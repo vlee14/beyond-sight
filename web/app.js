@@ -141,11 +141,23 @@ async function pollLiveOnce() {
     const res = await fetch(`/api/live?target=${encodeURIComponent(liveTarget)}`);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const payload = await res.json();
+    const normLinks = (payload.activeLinks || []).map((l) => ({
+      ...l,
+      emitterID: l.emitterID ?? l.emitterId,
+      rawRSSI: l.rawRSSI ?? l.rawRssi ?? -80,
+      baselineRSSI: l.baselineRSSI ?? l.baselineRssi ?? -80,
+      attenuationDB: l.attenuationDB ?? l.attenuationDb ?? 0,
+      recentRSSIHistory: l.recentRSSIHistory ?? l.recentRssiHistory ?? []
+    }));
+    const normEmitters = (payload.emitters || [])
+      .map((e) => ({ ...e, lastRSSI: e.lastRSSI ?? e.lastRssi ?? -85 }))
+      .filter((e) => e.position && (e.isUserLocked || e.lastRSSI >= Number(minRssiSlider.value)))
+      .slice(0, 12);
     currentState = {
       floorPlan: payload.floorPlan || { walls: [], doors: [], objects: [] },
       receiverPosition: payload.receiverPosition || { x: 0, y: 0 },
-      emitters: (payload.emitters || []).filter((e) => e.position && (e.isUserLocked || (e.lastRSSI ?? -100) >= Number(minRssiSlider.value))).slice(0, 12),
-      links: payload.activeLinks || [],
+      emitters: normEmitters,
+      links: normLinks,
       rtiFrame: payload.rtiFrame || null,
       isArmed: payload.imuStationary !== false
     };

@@ -156,7 +156,7 @@ pub struct RFEmitter {
     pub is_user_locked: bool,
     #[serde(default = "default_mobility")]
     pub mobility: String,
-    #[serde(default = "default_rssi")]
+    #[serde(default = "default_rssi", alias = "lastRSSI")]
     pub last_rssi: f64,
     #[serde(default)]
     pub last_seen_ts: f64,
@@ -185,6 +185,7 @@ pub struct RFSample {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SavedLinkBaseline {
+    #[serde(alias = "emitterID")]
     pub emitter_id: String,
     pub baseline_mean: f64,
     pub baseline_variance: f64,

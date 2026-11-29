@@ -77,6 +77,37 @@ export class ReplayEngine {
 
   seek(targetTime) {
     const clamped = Math.max(this.tStart, Math.min(this.tEnd, targetTime));
+    const fpBounds = floorPlanBounds(this.snapshot?.floorPlan, 2.5);
+    const normalizedEmitters = (this.snapshot?.emitters || []).map((em) => {
+      let pos = em.position ? { ...em.position } : null;
+      if (pos) {
+        pos.x = Math.max(fpBounds.minX, Math.min(fpBounds.maxX, pos.x));
+        pos.y = Math.max(fpBounds.minY, Math.min(fpBounds.maxY, pos.y));
+      }
+      return {
+        id: em.id,
+        name: em.name || "RF Beacon",
+        vendor: em.vendor || "Unknown",
+        kind: em.kind || "RF Beacon",
+        position: pos,
+        positionUncertaintyMeters: em.positionUncertaintyMeters ?? 2.4,
+        txPowerAt1m: em.txPowerAt1m ?? -59.0,
+        pathLossExponent: em.pathLossExponent ?? 2.4,
+        isStationaryAnchor: Boolean(em.isStationaryAnchor),
+        isUserLocked: Boolean(em.isUserLocked),
+        mobility: em.mobility || "Stationary",
+        lastRssi: em.lastRssi ?? em.lastRSSI ?? -85.0,
+        lastSeenTs: em.lastSeenTs ?? this.tStart,
+        sampleCount: 0
+      };
+    });
+    const normalizedBaselines = (this.snapshot?.baselines || []).map((b) => ({
+      emitterId: b.emitterId ?? b.emitterID,
+      baselineMean: b.baselineMean ?? -75.0,
+      baselineVariance: b.baselineVariance ?? 2.5,
+      isLocked: Boolean(b.isLocked)
+    })).filter((b) => Boolean(b.emitterId));
+
     const { wasm } = getCoreBackend();
     if (wasm && typeof wasm.BeyondSightEngine === "function") {
       if (this.wasmEngine && typeof this.wasmEngine.free === "function") {
@@ -85,13 +116,18 @@ export class ReplayEngine {
       this.wasmEngine = new wasm.BeyondSightEngine();
       this.wasmEngine.configure(this.params.useMedian3, this.params.minRSSI, this.params.noiseFloorDB);
       if (this.snapshot) {
-        this.wasmEngine.import_workspace_json(JSON.stringify({
+        const ok = this.wasmEngine.import_workspace_json(JSON.stringify({
           schemaVersion: 1,
-          floorPlan: this.snapshot.floorPlan || { walls: [], doors: [], objects: [] },
+          floorPlan: this.snapshot.floorPlan || { id: "", name: "My Space", walls: [], doors: [], objects: [] },
           receiverPosition: this.snapshot.receiverPosition || { x: 0, y: 0 },
-          emitters: this.snapshot.emitters || [],
-          baselines: this.snapshot.baselines || []
+          emitters: normalizedEmitters,
+          baselines: normalizedBaselines
         }));
+        if (!ok) {
+          console.warn("WASM import_workspace_json failed; falling back to JS core");
+          this.wasmEngine.free();
+          this.wasmEngine = null;
+        }
       }
     } else {
       this.wasmEngine = null;
@@ -187,11 +223,23 @@ export class ReplayEngine {
   evaluate() {
     if (this.wasmEngine) {
       const payload = JSON.parse(this.wasmEngine.tick_rti_json(this.params.rtiMode, this.currentTime, true));
+      const links = (payload.activeLinks || []).map((l) => ({
+        ...l,
+        emitterID: l.emitterID ?? l.emitterId,
+        rawRSSI: l.rawRSSI ?? l.rawRssi ?? -80,
+        baselineRSSI: l.baselineRSSI ?? l.baselineRssi ?? -80,
+        attenuationDB: l.attenuationDB ?? l.attenuationDb ?? 0,
+        recentRSSIHistory: l.recentRSSIHistory ?? l.recentRssiHistory ?? []
+      }));
+      const emitters = (payload.emitters || []).map((e) => ({
+        ...e,
+        lastRSSI: e.lastRSSI ?? e.lastRssi ?? -85
+      }));
       return {
         floorPlan: payload.floorPlan,
         receiverPosition: payload.receiverPosition,
-        emitters: payload.emitters || [],
-        links: payload.activeLinks || [],
+        emitters,
+        links,
         rtiFrame: payload.rtiFrame,
         currentTime: this.currentTime,
         duration: Math.max(0, this.tEnd - this.tStart),
