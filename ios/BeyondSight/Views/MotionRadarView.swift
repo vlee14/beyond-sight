@@ -1,196 +1,213 @@
 import SwiftUI
 import BeyondSightPhysics
 
-/// Tab 1: Live Radio Tomographic Imaging (RTI) & Through-Wall Motion Radar.
+/// Tab 1: High-Clarity Live Apartment RF Motion Radar.
 struct MotionRadarView: View {
     @EnvironmentObject private var appState: AppState
     @State private var showFresnel: Bool = true
+    @State private var showAllLabels: Bool = false
+
+    private var disruptedLinks: [RFLinkState] {
+        appState.activeLinks.filter { $0.motionZScore >= 1.6 }
+    }
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(spacing: 14) {
-                    // Live RF Motion Status Banner
-                    alertStatusCard
+            VStack(spacing: 12) {
+                // 1. Clean Top Motion HUD
+                topStatusHUD
 
-                    // Main Live 2D Floorplan + RTI Heatmap
+                // 2. Hero Interactive Apartment Radar Canvas
+                ZStack(alignment: .topTrailing) {
                     FloorPlanCanvasView(
                         floorPlan: appState.floorPlan,
                         rtiFrame: appState.rtiFrame,
                         links: appState.activeLinks,
-                        emitters: appState.stationaryAnchors,
+                        emitters: appState.visibleMapEmitters,
                         receiverPosition: appState.receiverPosition,
                         trajectory: appState.poseTracker.trajectory,
-                        fieldSamples: [],
                         showHeatmap: true,
                         showFresnelZones: showFresnel,
-                        showFieldDots: false
+                        showAllLabels: showAllLabels,
+                        showRadarPulse: true
                     )
-                    .frame(height: 320)
 
-                    if appState.floorPlan.walls.isEmpty {
-                        Text("Tip: Nearby 2.4 GHz BLE beacons are shown immediately by estimated distance. Open the AR Map tab to scan your real walls with LiDAR RoomPlan and pin exact emitter locations.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-
-                    // RTI Solver Controls
-                    VStack(spacing: 10) {
-                        HStack {
-                            Text("RTI Reconstruction Mode")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Menu {
-                                ForEach(RTIMode.allCases, id: \.self) { mode in
-                                    Button(mode.rawValue) {
-                                        appState.rtiMode = mode
-                                    }
-                                }
-                            } label: {
-                                Label(appState.rtiMode.rawValue, systemImage: "waveform.path.ecg")
-                                    .font(.caption.weight(.semibold))
+                    // Compact Layer Menu Pill
+                    Menu {
+                        Toggle("Show Fresnel Zones", isOn: $showFresnel)
+                        Toggle("Show All Labels", isOn: $showAllLabels)
+                        Divider()
+                        Picker("RTI Mode", selection: $appState.rtiMode) {
+                            ForEach(RTIMode.allCases, id: \.self) { mode in
+                                Text(mode.rawValue).tag(mode)
                             }
                         }
-
-                        HStack(spacing: 10) {
-                            Button {
-                                if appState.isBaselinesLocked {
-                                    appState.unlockAdaptiveBaseline()
-                                } else {
-                                    appState.calibrateEmptyRoomBaseline()
-                                }
-                            } label: {
-                                Label(
-                                    appState.isBaselinesLocked ? "Baseline Locked" : "Lock Empty Baseline",
-                                    systemImage: appState.isBaselinesLocked ? "lock.fill" : "scope"
-                                )
-                                .font(.caption.weight(.semibold))
-                                .frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(appState.isBaselinesLocked ? .mint : .cyan)
-
-                            Toggle("Fresnel", isOn: $showFresnel)
-                                .toggleStyle(.button)
-                                .font(.caption.weight(.semibold))
-
-                            Button {
-                                appState.resetLiveSession()
-                            } label: {
-                                Image(systemName: "arrow.counterclockwise")
-                                    .font(.caption.weight(.semibold))
-                            }
-                            .buttonStyle(.bordered)
-                        }
+                    } label: {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(9)
+                            .background(.ultraThinMaterial, in: Circle())
                     }
                     .padding(12)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
 
-                    // Active Live Links Breakdown
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text("LIVE FRESNEL LINKS (\(appState.activeLinks.count))")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Text(String(format: "%.0f pkt/s", appState.bleScanner.packetsPerSecond))
-                                .font(.system(.caption2, design: .monospaced))
-                                .foregroundStyle(.cyan)
-                        }
-
-                        if appState.activeLinks.isEmpty {
-                            Text("Listening for nearby 2.4 GHz Bluetooth Low Energy beacons… Make sure Bluetooth permission is granted in Settings.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .padding(.vertical, 8)
-                        } else {
-                            ForEach(appState.activeLinks.prefix(8)) { link in
-                                linkRow(link)
-                            }
-                        }
+                    // Subtle toast pill when baseline saved or emitter moves
+                    if let toast = appState.toastMessage {
+                        Text(toast)
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay(Capsule().stroke(Color.cyan.opacity(0.5), lineWidth: 1))
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .padding(.top, 12)
                     }
-                    .padding(12)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
                 }
-                .padding()
+                .frame(maxHeight: .infinity)
+
+                // 3. Compact Live Activity Strip (only what actually matters right now)
+                liveHighlightsStrip
+
+                // 4. Primary Action Bar
+                HStack(spacing: 10) {
+                    Button {
+                        if appState.isBaselinesLocked {
+                            appState.unlockAdaptiveBaseline()
+                        } else {
+                            appState.saveAndLockBaseline()
+                        }
+                    } label: {
+                        Label(
+                            appState.isBaselinesLocked ? "Baseline Saved" : "Save Baseline",
+                            systemImage: appState.isBaselinesLocked ? "checkmark.shield.fill" : "scope"
+                        )
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 4)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(appState.isBaselinesLocked ? .mint : .cyan)
+
+                    Button {
+                        appState.saveWorkspaceToDisk()
+                    } label: {
+                        Label("Save Map", systemImage: "square.and.arrow.down")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.vertical, 4)
+                    }
+                    .buttonStyle(.bordered)
+                }
             }
+            .padding(.horizontal)
+            .padding(.bottom, 8)
             .navigationTitle("Beyond Sight")
             .navigationBarTitleDisplayMode(.inline)
         }
     }
 
-    private var alertStatusCard: some View {
+    private var topStatusHUD: some View {
         let throughWall = appState.rtiFrame?.throughWallDetected ?? false
-        let peakVal = appState.rtiFrame?.maxIntensity ?? 0.0
-        let hasMotion = peakVal >= 0.35
+        let intensity = appState.rtiFrame?.maxIntensity ?? 0.0
+        let hasMotion = intensity >= 0.35
+        let accent: Color = throughWall ? .red : (hasMotion ? .orange : .mint)
 
         return HStack(spacing: 12) {
             Circle()
-                .fill(throughWall ? Color.red : (hasMotion ? Color.orange : Color.mint))
-                .frame(width: 12, height: 12)
+                .fill(accent)
+                .frame(width: 11, height: 11)
+                .shadow(color: accent.opacity(0.8), radius: 6)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(
                     throughWall
-                        ? "THROUGH-WALL RF MOTION DETECTED"
-                        : (hasMotion ? "RF FRESNEL MOTION DETECTED" : "LIVE RF FIELD QUIET")
+                        ? "Through-Wall Motion"
+                        : (hasMotion ? "Motion Detected" : "Room Quiet")
                 )
-                .font(.caption.weight(.bold))
-                .foregroundStyle(throughWall ? .red : (hasMotion ? .orange : .mint))
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(accent)
 
-                Text(appState.statusBanner)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
+                HStack(spacing: 6) {
+                    Text("\(appState.activeLinks.count) links")
+                    if !appState.floorPlan.walls.isEmpty {
+                        Text("• \(appState.floorPlan.walls.count) walls")
+                    }
+                    if let saved = appState.baselineSavedAt {
+                        Text("• Base \(saved.formatted(.relative(presentation: .numeric)))")
+                    }
+                }
+                .font(.caption2)
+                .foregroundStyle(.secondary)
             }
 
             Spacer()
 
-            VStack(alignment: .trailing, spacing: 2) {
-                Text(String(format: "%.2f", peakVal))
-                    .font(.system(.subheadline, design: .monospaced).weight(.bold))
-                Text(appState.motionGate.isStationary ? "IMU STILL" : "MOVING")
+            // Clean Motion Energy Meter Bar
+            VStack(alignment: .trailing, spacing: 4) {
+                Text(appState.motionGate.isStationary ? "STILL" : "WALKING")
                     .font(.system(size: 9, weight: .bold, design: .monospaced))
                     .foregroundStyle(appState.motionGate.isStationary ? .cyan : .yellow)
+
+                ProgressView(value: min(1.0, intensity / 1.5))
+                    .progressViewStyle(.linear)
+                    .tint(accent)
+                    .frame(width: 64)
             }
         }
-        .padding(12)
-        .background(
-            RoundedRectangle(cornerRadius: 14)
-                .fill(throughWall ? Color.red.opacity(0.14) : Color.white.opacity(0.06))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14)
-                        .stroke(throughWall ? Color.red.opacity(0.6) : Color.white.opacity(0.12), lineWidth: 1)
-                )
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16)
+                .stroke(throughWall ? Color.red.opacity(0.6) : Color.white.opacity(0.1), lineWidth: 1)
         )
     }
 
-    private func linkRow(_ link: RFLinkState) -> some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(link.emitterName)
-                        .font(.caption.weight(.semibold))
-                    if link.isThroughWall {
-                        Text("\(link.wallCrossings) WALL")
-                            .font(.system(size: 9, weight: .bold, design: .monospaced))
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Color.orange.opacity(0.22), in: Capsule())
-                            .foregroundStyle(.orange)
+    private var liveHighlightsStrip: some View {
+        let moved = appState.relocatedOrMobileEmitters
+        return Group {
+            if !disruptedLinks.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(disruptedLinks.prefix(4)) { link in
+                            HStack(spacing: 6) {
+                                Image(systemName: link.isThroughWall ? "rectangle.split.2x1.fill" : "waveform.path.ecg")
+                                    .font(.caption2)
+                                    .foregroundStyle(link.isThroughWall ? .red : .orange)
+                                Text(link.emitterName)
+                                    .font(.caption.weight(.semibold))
+                                Text(String(format: "Z %.1f", link.motionZScore))
+                                    .font(.system(.caption2, design: .monospaced).weight(.bold))
+                                    .foregroundStyle(.orange)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Color.orange.opacity(0.14), in: Capsule())
+                        }
                     }
                 }
-                Text(String(format: "RSSI %.0f dBm • Δ %.1f dB • σ %.1f dB • r₁ %.2fm", link.rawRSSI, link.attenuationDB, link.rollingVariance.squareRoot(), link.maxFresnelRadiusMeters))
-                    .font(.system(size: 10, design: .monospaced))
+            } else if !moved.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(moved.prefix(3)) { em in
+                            HStack(spacing: 6) {
+                                Image(systemName: em.mobility == .mobile ? "figure.walk" : "arrow.triangle.2.circlepath")
+                                    .font(.caption2)
+                                    .foregroundStyle(em.mobility == .mobile ? .purple : .orange)
+                                Text("\(em.name) • \(em.mobility.rawValue)")
+                                    .font(.caption.weight(.medium))
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Color.purple.opacity(0.14), in: Capsule())
+                        }
+                    }
+                }
+            } else if appState.floorPlan.walls.isEmpty {
+                Text("Open Room Map to scan your apartment walls and pin nearby IoT anchors.")
+                    .font(.caption)
                     .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-            Spacer()
-            Text(String(format: "Z=%.1f", link.motionZScore))
-                .font(.system(.caption, design: .monospaced).weight(.bold))
-                .foregroundStyle(link.motionZScore >= 2.2 ? .red : (link.motionZScore >= 1.3 ? .yellow : .cyan))
         }
-        .padding(.vertical, 4)
     }
 }

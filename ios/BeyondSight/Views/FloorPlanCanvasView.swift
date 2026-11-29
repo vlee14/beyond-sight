@@ -1,8 +1,8 @@
 import SwiftUI
 import BeyondSightPhysics
 
-/// High-FPS SwiftUI Canvas rendering the RoomPlan floorplan, live RTI heatmap,
-/// 2.4 GHz Fresnel link ellipses, IoT emitter pins, receiver pose, and tap-to-pin interaction.
+/// High-clarity interactive Radar & Apartment Floorplan Canvas with pinch-to-zoom, drag-to-pan,
+/// live animated radar pulse rings, smooth thermal RTI glow, decluttered links, and mobility badges.
 struct FloorPlanCanvasView: View {
     let floorPlan: FloorPlan
     let rtiFrame: RTIFrame?
@@ -10,11 +10,16 @@ struct FloorPlanCanvasView: View {
     let emitters: [RFEmitter]
     let receiverPosition: Point2D
     let trajectory: [Point2D]
-    let fieldSamples: [FieldVoxelSample]
     let showHeatmap: Bool
     let showFresnelZones: Bool
-    let showFieldDots: Bool
+    let showAllLabels: Bool
+    let showRadarPulse: Bool
     var onTapFloorPoint: ((Point2D) -> Void)?
+
+    @State private var zoomScale: CGFloat = 1.0
+    @State private var committedZoom: CGFloat = 1.0
+    @State private var panOffset: CGSize = .zero
+    @State private var committedPan: CGSize = .zero
 
     private struct ViewportTransform {
         let scale: Double
@@ -38,18 +43,18 @@ struct FloorPlanCanvasView: View {
 
     private func computeBounds() -> FloorBounds {
         if !floorPlan.walls.isEmpty {
-            return floorPlan.bounds(padding: 0.45)
+            return floorPlan.bounds(padding: 0.55)
         }
-        var minX = receiverPosition.x - 2.5
-        var maxX = receiverPosition.x + 2.5
-        var minY = receiverPosition.y - 2.5
-        var maxY = receiverPosition.y + 2.5
+        var minX = receiverPosition.x - 2.8
+        var maxX = receiverPosition.x + 2.8
+        var minY = receiverPosition.y - 2.8
+        var maxY = receiverPosition.y + 2.8
         for e in emitters {
             if let p = e.position {
-                minX = min(minX, p.x - 0.7)
-                maxX = max(maxX, p.x + 0.7)
-                minY = min(minY, p.y - 0.7)
-                maxY = max(maxY, p.y + 0.7)
+                minX = min(minX, p.x - 0.8)
+                maxX = max(maxX, p.x + 0.8)
+                minY = min(minY, p.y - 0.8)
+                maxY = max(maxY, p.y + 0.8)
             }
         }
         return FloorBounds(minX: minX, maxX: maxX, minY: minY, maxY: maxY)
@@ -57,81 +62,83 @@ struct FloorPlanCanvasView: View {
 
     private func makeTransform(size: CGSize) -> ViewportTransform {
         let bounds = computeBounds()
-        let pad: Double = 18.0
+        let pad: Double = 20.0
         let availW = max(10.0, Double(size.width) - pad * 2)
         let availH = max(10.0, Double(size.height) - pad * 2)
-        let scale = min(availW / bounds.width, availH / bounds.height)
+        let baseScale = min(availW / bounds.width, availH / bounds.height)
+        let scale = baseScale * Double(zoomScale)
         let contentW = bounds.width * scale
         let contentH = bounds.height * scale
-        let offsetX = (Double(size.width) - contentW) * 0.5
-        let offsetY = (Double(size.height) - contentH) * 0.5
+        let offsetX = (Double(size.width) - contentW) * 0.5 + Double(panOffset.width)
+        let offsetY = (Double(size.height) - contentH) * 0.5 - Double(panOffset.height)
         return ViewportTransform(scale: scale, offsetX: offsetX, offsetY: offsetY, bounds: bounds, canvasHeight: Double(size.height))
     }
 
     var body: some View {
         GeometryReader { geo in
             let vp = makeTransform(size: geo.size)
-            Canvas { context, size in
-                // 1. Background radar grid
-                drawGrid(context: &context, size: size, vp: vp)
-
-                // 2. RTI Heatmap layer
-                if showHeatmap, let frame = rtiFrame {
-                    drawRTIHeatmap(context: &context, frame: frame, vp: vp)
-                }
-
-                // 3. Optional RF Field walk-around dots
-                if showFieldDots {
-                    drawFieldDots(context: &context, vp: vp)
-                }
-
-                // 4. Room furniture outlines
-                drawObjects(context: &context, vp: vp)
-
-                // 5. RF links & Fresnel zones
-                if showFresnelZones {
-                    drawLinksAndFresnel(context: &context, vp: vp)
-                }
-
-                // 6. Architectural walls & doorways
-                drawWallsAndDoors(context: &context, vp: vp)
-
-                // 7. Walked trajectory
-                if trajectory.count >= 2 {
-                    var path = Path()
-                    path.move(to: vp.toScreen(trajectory[0]))
-                    for pt in trajectory.dropFirst() {
-                        path.addLine(to: vp.toScreen(pt))
+            ZStack(alignment: .bottomLeading) {
+                TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: !showRadarPulse)) { timeline in
+                    let phase = timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 3.0) / 3.0
+                    Canvas { context, size in
+                        drawGrid(context: &context, vp: vp)
+                        if showRadarPulse {
+                            drawRadarRings(context: &context, vp: vp, phase: phase)
+                        }
+                        if showHeatmap, let frame = rtiFrame {
+                            drawRTIHeatmap(context: &context, frame: frame, vp: vp)
+                        }
+                        drawObjects(context: &context, vp: vp)
+                        drawLinks(context: &context, vp: vp)
+                        drawWallsAndDoors(context: &context, vp: vp)
+                        drawTrajectory(context: &context, vp: vp)
+                        drawEmitters(context: &context, vp: vp)
+                        if showHeatmap, let peak = rtiFrame?.peakPosition {
+                            drawPeakReticle(context: &context, peak: peak, vp: vp, phase: phase)
+                        }
+                        drawReceiver(context: &context, vp: vp)
                     }
-                    context.stroke(path, with: .color(.cyan.opacity(0.45)), style: StrokeStyle(lineWidth: 1.5, dash: [4, 4]))
                 }
+                .background(
+                    RadialGradient(
+                        colors: [Color(red: 0.05, green: 0.10, blue: 0.16), Color(red: 0.02, green: 0.04, blue: 0.07)],
+                        center: .center,
+                        startRadius: 20,
+                        endRadius: 380
+                    )
+                )
 
-                // 8. Stationary IoT emitters
-                drawEmitters(context: &context, vp: vp)
-
-                // 9. Peak RTI detection reticle
-                if showHeatmap, let peak = rtiFrame?.peakPosition {
-                    let p = vp.toScreen(peak)
-                    let r: CGFloat = 15
-                    let reticle = Path(ellipseIn: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2))
-                    context.stroke(reticle, with: .color(.orange), style: StrokeStyle(lineWidth: 2, dash: [4, 3]))
+                // Compact visual legend + reset zoom pill
+                HStack(spacing: 10) {
+                    legendDot(color: .mint, text: "Anchor")
+                    legendDot(color: .orange, text: "Moved")
+                    legendDot(color: .purple, text: "Mobile")
+                    legendDot(color: .red, text: "Motion")
+                    if zoomScale != 1.0 || panOffset != .zero {
+                        Spacer()
+                        Button("Reset View") {
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                zoomScale = 1.0
+                                committedZoom = 1.0
+                                panOffset = .zero
+                                committedPan = .zero
+                            }
+                        }
+                        .font(.system(size: 10, weight: .bold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(.ultraThinMaterial, in: Capsule())
+                    }
                 }
-
-                // 10. iPhone receiver position
-                let rx = vp.toScreen(receiverPosition)
-                let rxRing = Path(ellipseIn: CGRect(x: rx.x - 11, y: rx.y - 11, width: 22, height: 22))
-                context.fill(rxRing, with: .color(.cyan.opacity(0.25)))
-                context.stroke(rxRing, with: .color(.cyan), lineWidth: 2)
-                let rxCore = Path(ellipseIn: CGRect(x: rx.x - 4.5, y: rx.y - 4.5, width: 9, height: 9))
-                context.fill(rxCore, with: .color(.cyan))
-                let phoneText = Text("iPhone").font(.system(size: 9, weight: .bold, design: .monospaced)).foregroundColor(.cyan)
-                context.draw(phoneText, at: CGPoint(x: rx.x, y: rx.y + 17))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color.black.opacity(0.42), in: Capsule())
+                .padding(10)
             }
-            .background(Color(red: 0.04, green: 0.06, blue: 0.10))
-            .clipShape(RoundedRectangle(cornerRadius: 16))
+            .clipShape(RoundedRectangle(cornerRadius: 20))
             .overlay(
-                RoundedRectangle(cornerRadius: 16)
-                    .stroke(Color.cyan.opacity(0.25), lineWidth: 1)
+                RoundedRectangle(cornerRadius: 20)
+                    .stroke(Color.cyan.opacity(0.28), lineWidth: 1)
             )
             .contentShape(Rectangle())
             .gesture(
@@ -141,12 +148,40 @@ struct FloorPlanCanvasView: View {
                         onTapFloorPoint?(worldPt)
                     }
             )
+            .simultaneousGesture(
+                MagnificationGesture()
+                    .onChanged { val in
+                        zoomScale = max(0.65, min(3.5, committedZoom * val))
+                    }
+                    .onEnded { _ in
+                        committedZoom = zoomScale
+                    }
+            )
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 8)
+                    .onChanged { val in
+                        panOffset = CGSize(
+                            width: committedPan.width + val.translation.width,
+                            height: committedPan.height + val.translation.height
+                        )
+                    }
+                    .onEnded { _ in
+                        committedPan = panOffset
+                    }
+            )
         }
     }
 
-    // MARK: - Drawing Helpers
+    private func legendDot(color: Color, text: String) -> some View {
+        HStack(spacing: 4) {
+            Circle().fill(color).frame(width: 6, height: 6)
+            Text(text).font(.system(size: 9, weight: .medium)).foregroundStyle(.white.opacity(0.75))
+        }
+    }
 
-    private func drawGrid(context: inout GraphicsContext, size: CGSize, vp: ViewportTransform) {
+    // MARK: - Drawing Layers
+
+    private func drawGrid(context: inout GraphicsContext, vp: ViewportTransform) {
         let startX = Int(floor(vp.bounds.minX))
         let endX = Int(ceil(vp.bounds.maxX))
         let startY = Int(floor(vp.bounds.minY))
@@ -154,53 +189,43 @@ struct FloorPlanCanvasView: View {
 
         var gridPath = Path()
         for gx in startX...endX {
-            let p1 = vp.toScreen(Point2D(x: Double(gx), y: vp.bounds.minY))
-            let p2 = vp.toScreen(Point2D(x: Double(gx), y: vp.bounds.maxY))
-            gridPath.move(to: p1)
-            gridPath.addLine(to: p2)
+            gridPath.move(to: vp.toScreen(Point2D(x: Double(gx), y: vp.bounds.minY)))
+            gridPath.addLine(to: vp.toScreen(Point2D(x: Double(gx), y: vp.bounds.maxY)))
         }
         for gy in startY...endY {
-            let p1 = vp.toScreen(Point2D(x: vp.bounds.minX, y: Double(gy)))
-            let p2 = vp.toScreen(Point2D(x: vp.bounds.maxX, y: Double(gy)))
-            gridPath.move(to: p1)
-            gridPath.addLine(to: p2)
+            gridPath.move(to: vp.toScreen(Point2D(x: vp.bounds.minX, y: Double(gy))))
+            gridPath.addLine(to: vp.toScreen(Point2D(x: vp.bounds.maxX, y: Double(gy))))
         }
-        context.stroke(gridPath, with: .color(.white.opacity(0.06)), lineWidth: 0.8)
+        context.stroke(gridPath, with: .color(.white.opacity(0.05)), lineWidth: 0.7)
+    }
+
+    private func drawRadarRings(context: inout GraphicsContext, vp: ViewportTransform, phase: Double) {
+        let center = vp.toScreen(receiverPosition)
+        // Static 2m & 4m range rings
+        for meters in [2.0, 4.0] {
+            let r = CGFloat(meters * vp.scale)
+            let ring = Path(ellipseIn: CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2))
+            context.stroke(ring, with: .color(.cyan.opacity(0.08)), style: StrokeStyle(lineWidth: 0.8, dash: [4, 6]))
+        }
+        // Expanding live RF pulse ring
+        let pulseR = CGFloat((0.3 + phase * 5.2) * vp.scale)
+        let alpha = (1.0 - phase) * 0.28
+        let pulse = Path(ellipseIn: CGRect(x: center.x - pulseR, y: center.y - pulseR, width: pulseR * 2, height: pulseR * 2))
+        context.stroke(pulse, with: .color(.cyan.opacity(alpha)), lineWidth: 1.4)
     }
 
     private func drawRTIHeatmap(context: inout GraphicsContext, frame: RTIFrame, vp: ViewportTransform) {
-        let normDenom = max(0.85, frame.maxIntensity)
-        let radius = CGFloat(frame.grid.cellSize * vp.scale * 0.92)
+        let normDenom = max(0.75, frame.maxIntensity)
+        let radius = CGFloat(frame.grid.cellSize * vp.scale * 1.15)
 
         for idx in 0..<frame.values.count {
             let v = frame.values[idx]
-            guard v > 0.06 else { continue }
+            guard v > 0.12 else { continue }
             let intensity = min(1.0, v / normDenom)
             let pt = vp.toScreen(frame.grid.center(at: idx))
             let rect = CGRect(x: pt.x - radius, y: pt.y - radius, width: radius * 2, height: radius * 2)
-            let color = heatmapColor(intensity: intensity)
-            context.fill(Path(ellipseIn: rect), with: .color(color.opacity(0.16 + 0.52 * intensity)))
-        }
-    }
-
-    private func heatmapColor(intensity: Double) -> Color {
-        if intensity < 0.35 {
-            return Color(red: 0.05, green: 0.55, blue: 0.95)
-        } else if intensity < 0.68 {
-            return Color(red: 0.98, green: 0.65, blue: 0.12)
-        } else {
-            return Color(red: 1.0, green: 0.22, blue: 0.22)
-        }
-    }
-
-    private func drawFieldDots(context: inout GraphicsContext, vp: ViewportTransform) {
-        for sample in fieldSamples {
-            let p = vp.toScreen(sample.position)
-            let norm = max(0.0, min(1.0, (sample.meanRSSI + 92.0) / 47.0))
-            let color = Color(hue: 0.62 - 0.52 * norm, saturation: 0.88, brightness: 0.95)
-            let dot = Path(ellipseIn: CGRect(x: p.x - 9, y: p.y - 9, width: 18, height: 18))
-            context.fill(dot, with: .color(color.opacity(0.45)))
-            context.stroke(dot, with: .color(color.opacity(0.85)), lineWidth: 1)
+            let color: Color = intensity < 0.45 ? .cyan : (intensity < 0.75 ? .orange : .red)
+            context.fill(Path(ellipseIn: rect), with: .color(color.opacity(0.12 + 0.42 * intensity)))
         }
     }
 
@@ -210,51 +235,50 @@ struct FloorPlanCanvasView: View {
             let w = CGFloat(obj.width * vp.scale)
             let h = CGFloat(obj.depth * vp.scale)
             let rect = CGRect(x: center.x - w * 0.5, y: center.y - h * 0.5, width: w, height: h)
-            let path = Path(roundedRect: rect, cornerRadius: 4)
-            context.fill(path, with: .color(.white.opacity(0.06)))
-            context.stroke(path, with: .color(.white.opacity(0.18)), lineWidth: 1)
-            let text = Text(obj.category).font(.system(size: 8, design: .monospaced)).foregroundColor(.white.opacity(0.45))
-            context.draw(text, at: center)
+            let path = Path(roundedRect: rect, cornerRadius: 5)
+            context.fill(path, with: .color(.white.opacity(0.05)))
+            context.stroke(path, with: .color(.white.opacity(0.16)), lineWidth: 1)
         }
     }
 
-    private func drawLinksAndFresnel(context: inout GraphicsContext, vp: ViewportTransform) {
+    private func drawLinks(context: inout GraphicsContext, vp: ViewportTransform) {
         for link in links {
             let p1 = vp.toScreen(link.receiverPosition)
             let p2 = vp.toScreen(link.emitterPosition)
+            let isDisrupted = link.motionZScore >= 1.6
 
-            let color: Color
-            let width: CGFloat
-            if link.motionZScore >= 2.3 {
-                color = link.isThroughWall ? .red : .orange
-                width = 2.4
-            } else if link.motionZScore >= 1.3 {
-                color = .yellow
-                width = 1.6
-            } else {
-                color = .cyan.opacity(0.42)
-                width = 1.0
+            // Keep quiet links ultra-subtle so motion pops out clearly
+            if !isDisrupted {
+                var quietLine = Path()
+                quietLine.move(to: p1)
+                quietLine.addLine(to: p2)
+                context.stroke(quietLine, with: .color(.cyan.opacity(0.14)), lineWidth: 0.9)
+                continue
             }
 
-            let mid = CGPoint(x: (p1.x + p2.x) * 0.5, y: (p1.y + p2.y) * 0.5)
-            let dx = p2.x - p1.x
-            let dy = p2.y - p1.y
-            let length = hypot(dx, dy)
-            let angle = atan2(dy, dx)
-            let minorAxis = CGFloat(max(8.0, link.maxFresnelRadiusMeters * 2.0 * vp.scale))
+            let color: Color = link.motionZScore >= 2.3 ? (link.isThroughWall ? .red : .orange) : .yellow
 
-            var ellipseCtx = context
-            ellipseCtx.translateBy(x: mid.x, y: mid.y)
-            ellipseCtx.rotate(by: Angle(radians: Double(angle)))
-            let ellipseRect = CGRect(x: -length * 0.5, y: -minorAxis * 0.5, width: length, height: minorAxis)
-            let ellipsePath = Path(ellipseIn: ellipseRect)
-            ellipseCtx.fill(ellipsePath, with: .color(color.opacity(link.motionZScore >= 2.0 ? 0.16 : 0.04)))
-            ellipseCtx.stroke(ellipsePath, with: .color(color.opacity(0.32)), style: StrokeStyle(lineWidth: 0.8, dash: [3, 3]))
+            if showFresnelZones {
+                let mid = CGPoint(x: (p1.x + p2.x) * 0.5, y: (p1.y + p2.y) * 0.5)
+                let dx = p2.x - p1.x
+                let dy = p2.y - p1.y
+                let length = hypot(dx, dy)
+                let angle = atan2(dy, dx)
+                let minorAxis = CGFloat(max(10.0, link.maxFresnelRadiusMeters * 2.0 * vp.scale))
 
-            var line = Path()
-            line.move(to: p1)
-            line.addLine(to: p2)
-            context.stroke(line, with: .color(color.opacity(0.85)), lineWidth: width)
+                var ellipseCtx = context
+                ellipseCtx.translateBy(x: mid.x, y: mid.y)
+                ellipseCtx.rotate(by: Angle(radians: Double(angle)))
+                let rect = CGRect(x: -length * 0.5, y: -minorAxis * 0.5, width: length, height: minorAxis)
+                let path = Path(ellipseIn: rect)
+                ellipseCtx.fill(path, with: .color(color.opacity(0.16)))
+                ellipseCtx.stroke(path, with: .color(color.opacity(0.45)), style: StrokeStyle(lineWidth: 1.0, dash: [4, 3]))
+            }
+
+            var activeLine = Path()
+            activeLine.move(to: p1)
+            activeLine.addLine(to: p2)
+            context.stroke(activeLine, with: .color(color.opacity(0.9)), lineWidth: 2.3)
         }
     }
 
@@ -263,34 +287,81 @@ struct FloorPlanCanvasView: View {
             var path = Path()
             path.move(to: vp.toScreen(wall.start))
             path.addLine(to: vp.toScreen(wall.end))
-            context.stroke(path, with: .color(.white.opacity(0.88)), style: StrokeStyle(lineWidth: 3.2, lineCap: .round))
+            context.stroke(path, with: .color(.white.opacity(0.92)), style: StrokeStyle(lineWidth: 3.4, lineCap: .round))
         }
-
         for door in floorPlan.doors {
             var path = Path()
             path.move(to: vp.toScreen(door.start))
             path.addLine(to: vp.toScreen(door.end))
-            context.stroke(path, with: .color(Color(red: 0.04, green: 0.06, blue: 0.10)), lineWidth: 4.5)
-            context.stroke(path, with: .color(.cyan.opacity(0.6)), style: StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
+            context.stroke(path, with: .color(Color(red: 0.03, green: 0.06, blue: 0.10)), lineWidth: 5.0)
+            context.stroke(path, with: .color(.cyan.opacity(0.65)), style: StrokeStyle(lineWidth: 1.6, dash: [4, 3]))
         }
     }
 
+    private func drawTrajectory(context: inout GraphicsContext, vp: ViewportTransform) {
+        guard trajectory.count >= 2 else { return }
+        var path = Path()
+        path.move(to: vp.toScreen(trajectory[0]))
+        for pt in trajectory.dropFirst() {
+            path.addLine(to: vp.toScreen(pt))
+        }
+        context.stroke(path, with: .color(.cyan.opacity(0.35)), style: StrokeStyle(lineWidth: 1.4, dash: [3, 4]))
+    }
+
     private func drawEmitters(context: inout GraphicsContext, vp: ViewportTransform) {
+        let disruptedIDs = Set(links.filter { $0.motionZScore >= 1.6 }.map(\.emitterID))
+        let topLabelIDs = Set(emitters.sorted { $0.lastRSSI > $1.lastRSSI }.prefix(5).map(\.id))
+
         for emitter in emitters {
             guard let pos = emitter.position else { continue }
             let pt = vp.toScreen(pos)
-            let color: Color = emitter.isUserLocked ? .mint : (emitter.isStationaryAnchor ? .cyan : .gray)
 
-            let uncR = CGFloat(min(30.0, max(7.0, emitter.positionUncertaintyMeters * vp.scale * 0.3)))
-            let ring = Path(ellipseIn: CGRect(x: pt.x - uncR, y: pt.y - uncR, width: uncR * 2, height: uncR * 2))
-            context.stroke(ring, with: .color(color.opacity(0.35)), lineWidth: 1)
+            let color: Color
+            switch emitter.mobility {
+            case .mobile: color = .purple
+            case .relocated: color = .orange
+            case .stationary: color = emitter.isUserLocked ? .mint : .cyan
+            }
 
-            let node = Path(ellipseIn: CGRect(x: pt.x - 4.5, y: pt.y - 4.5, width: 9, height: 9))
-            context.fill(node, with: .color(color))
+            if emitter.mobility != .stationary {
+                let halo = Path(ellipseIn: CGRect(x: pt.x - 10, y: pt.y - 10, width: 20, height: 20))
+                context.stroke(halo, with: .color(color.opacity(0.75)), style: StrokeStyle(lineWidth: 1.4, dash: [3, 2]))
+            }
 
-            let shortName = emitter.name.count > 16 ? String(emitter.name.prefix(15)) + "…" : emitter.name
-            let label = Text(shortName).font(.system(size: 8.5, weight: .semibold, design: .monospaced)).foregroundColor(.white.opacity(0.85))
-            context.draw(label, at: CGPoint(x: pt.x, y: pt.y - 12))
+            let dot = Path(ellipseIn: CGRect(x: pt.x - 4.5, y: pt.y - 4.5, width: 9, height: 9))
+            context.fill(dot, with: .color(color))
+
+            // Only show labels for important/pinned/disrupted/moved emitters to keep map clean
+            let shouldLabel = showAllLabels || emitter.isUserLocked || emitter.mobility != .stationary || disruptedIDs.contains(emitter.id) || topLabelIDs.contains(emitter.id)
+            if shouldLabel {
+                let shortName = emitter.name.count > 14 ? String(emitter.name.prefix(13)) + "…" : emitter.name
+                let label = Text(shortName)
+                    .font(.system(size: 9, weight: .semibold, design: .rounded))
+                    .foregroundColor(.white.opacity(0.88))
+                context.draw(label, at: CGPoint(x: pt.x, y: pt.y - 13))
+            }
         }
+    }
+
+    private func drawPeakReticle(context: inout GraphicsContext, peak: Point2D, vp: ViewportTransform, phase: Double) {
+        let p = vp.toScreen(peak)
+        let r = CGFloat(13.0 + 5.0 * sin(phase * 2.0 * Double.pi))
+        let ring = Path(ellipseIn: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2))
+        context.stroke(ring, with: .color(.red.opacity(0.9)), lineWidth: 2.2)
+
+        let dist = receiverPosition.distance(to: peak)
+        let tag = Text(String(format: "MOTION %.1fm", dist))
+            .font(.system(size: 9, weight: .bold, design: .monospaced))
+            .foregroundColor(.orange)
+        context.draw(tag, at: CGPoint(x: p.x, y: p.y - r - 10))
+    }
+
+    private func drawReceiver(context: inout GraphicsContext, vp: ViewportTransform) {
+        let rx = vp.toScreen(receiverPosition)
+        let outer = Path(ellipseIn: CGRect(x: rx.x - 10, y: rx.y - 10, width: 20, height: 20))
+        context.fill(outer, with: .color(.cyan.opacity(0.25)))
+        context.stroke(outer, with: .color(.cyan), lineWidth: 2.2)
+        let core = Path(ellipseIn: CGRect(x: rx.x - 4, y: rx.y - 4, width: 8, height: 8))
+        context.fill(core, with: .color(.white))
     }
 }

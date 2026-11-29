@@ -10,17 +10,12 @@ struct ContentView: View {
 
             ScanAndMapView()
                 .tabItem {
-                    Label("AR Map", systemImage: "arkit")
+                    Label("Room Map", systemImage: "arkit")
                 }
 
             PhysicsLabView()
                 .tabItem {
-                    Label("Physics Lab", systemImage: "waveform.path.ecg")
-                }
-
-            RFFieldExplorerView()
-                .tabItem {
-                    Label("RF Field", systemImage: "map.fill")
+                    Label("Lab & Sync", systemImage: "waveform.path.ecg")
                 }
         }
         .tint(.cyan)

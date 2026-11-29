@@ -23,6 +23,65 @@ public enum EmitterKind: String, Codable, Hashable, Sendable, CaseIterable {
     }
 }
 
+/// Observed physical mobility state of an RF emitter.
+public enum EmitterMobility: String, Codable, Hashable, Sendable {
+    case stationary = "Stationary"
+    case relocated = "Relocated"
+    case mobile = "Moving"
+}
+
+/// Persisted per-emitter RF baseline so empty-room calibration survives app restarts.
+public struct SavedLinkBaseline: Codable, Hashable, Sendable {
+    public var emitterID: String
+    public var baselineMean: Double
+    public var baselineVariance: Double
+    public var isLocked: Bool
+    public var savedAt: Date
+
+    public init(
+        emitterID: String,
+        baselineMean: Double,
+        baselineVariance: Double,
+        isLocked: Bool,
+        savedAt: Date = Date()
+    ) {
+        self.emitterID = emitterID
+        self.baselineMean = baselineMean
+        self.baselineVariance = baselineVariance
+        self.isLocked = isLocked
+        self.savedAt = savedAt
+    }
+}
+
+/// Complete serializable apartment map, emitter arrangement, and RF baseline snapshot.
+public struct SavedWorkspaceSnapshot: Codable, Sendable {
+    public var schemaVersion: Int
+    public var savedAt: Date
+    public var floorPlan: FloorPlan
+    public var receiverPosition: Point2D
+    public var emitters: [RFEmitter]
+    public var baselines: [SavedLinkBaseline]
+    public var baselineSavedAt: Date?
+
+    public init(
+        schemaVersion: Int = 1,
+        savedAt: Date = Date(),
+        floorPlan: FloorPlan,
+        receiverPosition: Point2D,
+        emitters: [RFEmitter],
+        baselines: [SavedLinkBaseline],
+        baselineSavedAt: Date? = nil
+    ) {
+        self.schemaVersion = schemaVersion
+        self.savedAt = savedAt
+        self.floorPlan = floorPlan
+        self.receiverPosition = receiverPosition
+        self.emitters = emitters
+        self.baselines = baselines
+        self.baselineSavedAt = baselineSavedAt
+    }
+}
+
 /// An ambient wireless emitter discovered passively (BLE, Bonjour, or CSI bridge).
 public struct RFEmitter: Identifiable, Codable, Hashable, Sendable {
     public var id: String
@@ -35,6 +94,7 @@ public struct RFEmitter: Identifiable, Codable, Hashable, Sendable {
     public var pathLossExponent: Double
     public var isStationaryAnchor: Bool
     public var isUserLocked: Bool
+    public var mobility: EmitterMobility
     public var lastRSSI: Double
     public var lastSeen: Date
     public var sampleCount: Int
@@ -50,6 +110,7 @@ public struct RFEmitter: Identifiable, Codable, Hashable, Sendable {
         pathLossExponent: Double = 2.4,
         isStationaryAnchor: Bool = false,
         isUserLocked: Bool = false,
+        mobility: EmitterMobility = .stationary,
         lastRSSI: Double = -85.0,
         lastSeen: Date = Date(),
         sampleCount: Int = 0
@@ -64,6 +125,7 @@ public struct RFEmitter: Identifiable, Codable, Hashable, Sendable {
         self.pathLossExponent = pathLossExponent
         self.isStationaryAnchor = isStationaryAnchor
         self.isUserLocked = isUserLocked
+        self.mobility = mobility
         self.lastRSSI = lastRSSI
         self.lastSeen = lastSeen
         self.sampleCount = sampleCount

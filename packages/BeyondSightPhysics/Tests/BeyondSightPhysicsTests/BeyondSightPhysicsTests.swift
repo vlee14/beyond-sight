@@ -130,4 +130,49 @@ final class BeyondSightPhysicsTests: XCTestCase {
         XCTAssertEqual(fit.wallAttenuationDB, trueWallLoss, accuracy: 0.35)
         XCTAssertLessThan(fit.rmseDB, 0.2)
     }
+
+    func testBaselinePersistenceAndEmitterRelocationUpdate() {
+        let processor = RFLinkProcessor()
+        processor.ingest(emitterID: "tablet-1", rssi: -68.0, timestamp: 1.0, phoneIsStationary: true)
+        processor.lockBaselines()
+        let saved = processor.exportBaselines()
+        XCTAssertEqual(saved.count, 1)
+
+        let restoredProcessor = RFLinkProcessor()
+        restoredProcessor.restoreBaselines(saved)
+        let reExported = restoredProcessor.exportBaselines()
+        XCTAssertEqual(reExported.first?.baselineMean ?? 0, -68.0, accuracy: 0.01)
+        XCTAssertEqual(reExported.first?.isLocked, true)
+
+        // Test detecting a tablet moving much closer (+10 dB sustained shift for 10 seconds)
+        let tracker = EmitterArrangementTracker(relocationThresholdDB: 6.0, relocationHoldSeconds: 6.0)
+        let emitter = RFEmitter(
+            id: "tablet-1",
+            name: "iPad",
+            kind: .appleDevice,
+            position: Point2D(x: 4.0, y: 0.0),
+            pathLossExponent: 2.4
+        )
+        tracker.seedBaseline(emitterID: emitter.id, mean: -72.0)
+
+        var lastUpdate: ArrangementUpdate?
+        for step in 0..<20 {
+            let t = Double(step) * 0.5
+            if let upd = tracker.observe(
+                emitter: emitter,
+                rssi: -60.0 + (step % 2 == 0 ? 0.3 : -0.3),
+                receiverPosition: .zero,
+                timestamp: t,
+                phoneIsStationary: true
+            ) {
+                lastUpdate = upd
+            }
+        }
+
+        XCTAssertEqual(lastUpdate?.mobility, .relocated)
+        XCTAssertNotNil(lastUpdate?.updatedPosition)
+        if let newPos = lastUpdate?.updatedPosition {
+            XCTAssertLessThan(newPos.distance(to: .zero), 2.5, "Closer +12 dB shift should pull emitter inward")
+        }
+    }
 }

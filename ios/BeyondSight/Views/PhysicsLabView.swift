@@ -1,11 +1,13 @@
 import SwiftUI
+import UIKit
 import BeyondSightPhysics
 
-/// Tab 3: Live RF Physics Lab — RSSI Oscilloscope, Fresnel Geometry Inspector,
-/// and optional Tier-2 ESP32-S3 Wi-Fi CSI WebSocket Bridge.
+/// Tab 3: Local PC Log Sync, Live RF Oscilloscope, Path-Loss Fit & Optional ESP32-S3 CSI Bridge.
 struct PhysicsLabView: View {
     @EnvironmentObject private var appState: AppState
     @State private var bridgeURL: String = "ws://192.168.1.50:8765/csi"
+    @State private var showCSISection: Bool = false
+    @State private var copiedURL: Bool = false
 
     private var inspectedLink: RFLinkState? {
         if let selID = appState.selectedEmitterID,
@@ -19,7 +21,10 @@ struct PhysicsLabView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 14) {
-                    // Link Selector
+                    // 1. Local PC Telemetry Sync Server
+                    localSyncCard
+
+                    // 2. Live Oscilloscope for Selected Link
                     if !appState.activeLinks.isEmpty {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
@@ -42,55 +47,124 @@ struct PhysicsLabView: View {
                         }
                     }
 
-                    // Live RSSI Oscilloscope
                     if let link = inspectedLink {
                         oscilloscopeCard(link: link)
-                        fresnelPhysicsCard(link: link)
                     } else {
-                        Text("Listening for live 2.4 GHz BLE beacons… Once a nearby emitter is detected, its real-time RSSI oscilloscope and Fresnel metrics appear here.")
+                        Text("Listening for live 2.4 GHz BLE links…")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .padding()
                     }
 
-                    // Optional Tier-2 ESP32-S3 CSI Bridge
-                    csiBridgeCard
+                    // 3. Empirical Path-Loss & Wall Loss Fit
+                    pathLossCard
+
+                    // 4. Optional Tier-2 ESP32-S3 CSI Bridge (Collapsible)
+                    DisclosureGroup("Optional ESP32-S3 Wi-Fi CSI Bridge", isExpanded: $showCSISection) {
+                        csiBridgeContent
+                            .padding(.top, 8)
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .padding(12)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
                 }
                 .padding()
             }
-            .navigationTitle("RF Physics Lab")
+            .navigationTitle("Lab & PC Sync")
             .navigationBarTitleDisplayMode(.inline)
         }
+    }
+
+    private var localSyncCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("PC Log Fetch Server", systemImage: "laptopcomputer.and.iphone")
+                    .font(.headline)
+                Spacer()
+                Circle()
+                    .fill(appState.syncServer.isRunning ? Color.mint : Color.red)
+                    .frame(width: 9, height: 9)
+                Text(appState.syncServer.isRunning ? "ONLINE" : "OFF")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundStyle(appState.syncServer.isRunning ? .mint : .red)
+            }
+
+            // Highlighted URL for fetch_logs.py
+            HStack {
+                Text(appState.syncServer.serverURL)
+                    .font(.system(.subheadline, design: .monospaced).weight(.bold))
+                    .foregroundStyle(.cyan)
+                    .lineLimit(1)
+                Spacer()
+                Button(copiedURL ? "Copied" : "Copy") {
+                    UIPasteboard.general.string = appState.syncServer.serverURL
+                    copiedURL = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copiedURL = false }
+                }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.bordered)
+            }
+            .padding(10)
+            .background(Color.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
+
+            Text("On your PC (same Wi-Fi), run:\npython tools/fetch_logs.py \(appState.syncServer.serverURL)")
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundStyle(.secondary)
+
+            HStack(spacing: 10) {
+                Toggle("Record", isOn: Binding(
+                    get: { appState.telemetryLogger.isRecording },
+                    set: { appState.telemetryLogger.setRecording($0) }
+                ))
+                .toggleStyle(.button)
+                .font(.caption.weight(.semibold))
+
+                Text("\(appState.telemetryLogger.eventCount) events")
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+
+                Spacer()
+
+                Button("Clear") {
+                    appState.telemetryLogger.clear()
+                }
+                .font(.caption)
+                .buttonStyle(.bordered)
+
+                ShareLink(item: appState.exportSessionJSON()) {
+                    Image(systemName: "square.and.arrow.up")
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+        .padding(12)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
     }
 
     private func oscilloscopeCard(link: RFLinkState) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(link.emitterName)
-                        .font(.headline)
-                    Text("2.44 GHz Real-Time RSSI Waveform")
+                    Text(link.emitterName).font(.headline)
+                    Text(String(format: "2.44 GHz RSSI • Fresnel r₁ = %.2fm • %d walls", link.maxFresnelRadiusMeters, link.wallCrossings))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Text(String(format: "%.1f dBm", link.rawRSSI))
+                Text(String(format: "%.0f dBm", link.rawRSSI))
                     .font(.system(.title3, design: .monospaced).weight(.bold))
                     .foregroundStyle(.cyan)
             }
 
-            // Oscilloscope Canvas
             Canvas { ctx, size in
                 let hist = link.recentRSSIHistory
                 let minDB = -98.0
                 let maxDB = -42.0
-
                 func yPos(_ db: Double) -> CGFloat {
                     let norm = max(0.0, min(1.0, (db - minDB) / (maxDB - minDB)))
                     return size.height * (1.0 - CGFloat(norm))
                 }
 
-                // Horizontal dB gridlines
                 for db in stride(from: -90.0, through: -50.0, by: 10.0) {
                     let y = yPos(db)
                     var g = Path()
@@ -99,84 +173,75 @@ struct PhysicsLabView: View {
                     ctx.stroke(g, with: .color(.white.opacity(0.08)), lineWidth: 0.7)
                 }
 
-                // Calibrated baseline
                 let baseY = yPos(link.baselineRSSI)
                 var basePath = Path()
                 basePath.move(to: CGPoint(x: 0, y: baseY))
                 basePath.addLine(to: CGPoint(x: size.width, y: baseY))
-                ctx.stroke(basePath, with: .color(.mint.opacity(0.6)), style: StrokeStyle(lineWidth: 1.2, dash: [5, 4]))
+                ctx.stroke(basePath, with: .color(.mint.opacity(0.65)), style: StrokeStyle(lineWidth: 1.2, dash: [5, 4]))
 
-                // RSSI trace
                 guard hist.count >= 2 else { return }
                 var trace = Path()
                 for (idx, val) in hist.enumerated() {
                     let x = size.width * CGFloat(idx) / CGFloat(max(1, hist.count - 1))
                     let y = yPos(val)
-                    if idx == 0 {
-                        trace.move(to: CGPoint(x: x, y: y))
-                    } else {
-                        trace.addLine(to: CGPoint(x: x, y: y))
-                    }
+                    if idx == 0 { trace.move(to: CGPoint(x: x, y: y)) }
+                    else { trace.addLine(to: CGPoint(x: x, y: y)) }
                 }
-                let traceColor: Color = link.motionZScore >= 2.2 ? .red : .cyan
-                ctx.stroke(trace, with: .color(traceColor), lineWidth: 2.2)
+                ctx.stroke(trace, with: .color(link.motionZScore >= 2.2 ? .red : .cyan), lineWidth: 2.2)
             }
-            .frame(height: 145)
+            .frame(height: 135)
             .background(Color(red: 0.03, green: 0.05, blue: 0.09), in: RoundedRectangle(cornerRadius: 12))
 
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 metricBox(title: "Shadow Δ", value: String(format: "%.1f dB", link.attenuationDB), accent: .orange)
-                metricBox(title: "Jitter σ", value: String(format: "%.2f dB", link.rollingVariance.squareRoot()), accent: .yellow)
+                metricBox(title: "Jitter σ", value: String(format: "%.1f dB", link.rollingVariance.squareRoot()), accent: .yellow)
                 metricBox(title: "Motion Z", value: String(format: "%.1f", link.motionZScore), accent: link.motionZScore >= 2.2 ? .red : .mint)
                 metricBox(title: "Rate", value: String(format: "%.1f Hz", link.packetRateHz), accent: .cyan)
             }
         }
         .padding(12)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
     }
 
-    private func fresnelPhysicsCard(link: RFLinkState) -> some View {
+    private var pathLossCard: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Label("First Fresnel Zone Geometry (λ = 12.3 cm)", systemImage: "wave.3.forward.circle.fill")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.cyan)
-
             HStack {
-                metricBox(title: "Link Span d", value: String(format: "%.2f m", link.linkDistanceMeters), accent: .white)
-                metricBox(title: "Fresnel r₁", value: String(format: "%.2f m", link.maxFresnelRadiusMeters), accent: .cyan)
-                metricBox(title: "Wall Crossings", value: "\(link.wallCrossings)", accent: link.isThroughWall ? .orange : .mint)
-            }
-
-            Text("At 2.44 GHz, r₁ = √(λ·d₁·d₂ / (d₁ + d₂)). When a person steps within r₁ of the emitter-to-phone line, dielectric absorption (~65% water) shadows the primary wavefront and boosts multipath variance — even behind drywall.")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-        }
-        .padding(12)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
-    }
-
-    private var csiBridgeCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label("Tier-2 Wi-Fi CSI Bridge (Optional ESP32-S3)", systemImage: "antenna.radiowaves.left.and.right")
+                Label("Wall Attenuation & Path-Loss Fit", systemImage: "chart.xyaxis.line")
                     .font(.subheadline.weight(.semibold))
                 Spacer()
-                Text(appState.csiBridge.isConnected ? "LIVE" : "OFF")
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .foregroundStyle(appState.csiBridge.isConnected ? .mint : .secondary)
+                Button("Refit") { appState.recomputePathLossFit() }
+                    .font(.caption)
+                    .buttonStyle(.bordered)
             }
 
-            Text("Stock iOS blocks raw Wi-Fi OFDM subcarriers. Connect an optional ESP32-S3 CSI relay over local WebSocket to fuse 52-subcarrier Wi-Fi CSI directly into the same AR floorplan.")
+            if let fit = appState.pathLossFit {
+                HStack(spacing: 8) {
+                    metricBox(title: "P₀ @ 1m", value: String(format: "%.1f", fit.p0At1m), accent: .cyan)
+                    metricBox(title: "Exp n", value: String(format: "%.2f", fit.pathLossExponent), accent: .mint)
+                    metricBox(title: "Wall Loss", value: String(format: "%.1f dB", fit.wallAttenuationDB), accent: .orange)
+                    metricBox(title: "RMSE", value: String(format: "%.1f dB", fit.rmseDB), accent: .white)
+                }
+            } else {
+                Text("Walk around while scanning to fit empirical indoor exponent n and drywall attenuation in dB/wall.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(12)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private var csiBridgeContent: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Connect an external ESP32-S3 CSI relay over local WebSocket to fuse 52-subcarrier Wi-Fi CSI into the radar.")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
-
             HStack {
                 TextField("ws://host:port/csi", text: $bridgeURL)
                     .textFieldStyle(.roundedBorder)
                     .font(.system(.caption, design: .monospaced))
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
-
                 Button(appState.csiBridge.isConnected ? "Stop" : "Connect") {
                     if appState.csiBridge.isConnected {
                         appState.csiBridge.disconnect()
@@ -187,41 +252,19 @@ struct PhysicsLabView: View {
                 .buttonStyle(.borderedProminent)
                 .tint(appState.csiBridge.isConnected ? .red : .cyan)
             }
-
-            Text("Status: \(appState.csiBridge.statusMessage) • Packets: \(appState.csiBridge.receivedPacketCount)")
+            Text("\(appState.csiBridge.statusMessage) • \(appState.csiBridge.receivedPacketCount) packets")
                 .font(.system(size: 10, design: .monospaced))
                 .foregroundStyle(.secondary)
-
-            if !appState.csiBridge.lastSubcarrierAmplitudes.isEmpty {
-                Canvas { ctx, size in
-                    let amps = appState.csiBridge.lastSubcarrierAmplitudes
-                    let maxA = max(1.0, amps.max() ?? 1.0)
-                    let barW = max(1.0, size.width / CGFloat(amps.count))
-                    for (idx, a) in amps.enumerated() {
-                        let h = size.height * CGFloat(a / maxA)
-                        let rect = CGRect(x: CGFloat(idx) * barW, y: size.height - h, width: max(1.0, barW - 1), height: h)
-                        ctx.fill(Path(rect), with: .color(.mint))
-                    }
-                }
-                .frame(height: 60)
-                .background(Color.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
-            }
         }
-        .padding(12)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
     }
 
     private func metricBox(title: String, value: String, accent: Color) -> some View {
         VStack(spacing: 3) {
-            Text(title)
-                .font(.system(size: 9, weight: .semibold))
-                .foregroundStyle(.secondary)
-            Text(value)
-                .font(.system(.caption, design: .monospaced).weight(.bold))
-                .foregroundStyle(accent)
+            Text(title).font(.system(size: 9, weight: .semibold)).foregroundStyle(.secondary)
+            Text(value).font(.system(.caption, design: .monospaced).weight(.bold)).foregroundStyle(accent)
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 8)
+        .padding(.vertical, 7)
         .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
     }
 }

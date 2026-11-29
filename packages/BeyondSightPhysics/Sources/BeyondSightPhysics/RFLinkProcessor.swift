@@ -43,6 +43,48 @@ public final class RFLinkProcessor {
         }
     }
 
+    /// Re-baselines a single emitter (e.g., after a moved phone/tablet settles in a new location).
+    public func rebaseline(emitterID: String, toMean mean: Double, variance: Double = 1.5) {
+        if var buf = buffers[emitterID] {
+            buf.baselineMean = mean
+            buf.baselineVariance = max(0.5, variance)
+            buffers[emitterID] = buf
+        }
+    }
+
+    /// Exports all calibrated baselines for on-disk persistence across launches.
+    public func exportBaselines() -> [SavedLinkBaseline] {
+        let now = Date()
+        return buffers.map { key, buf in
+            SavedLinkBaseline(
+                emitterID: key,
+                baselineMean: buf.baselineMean,
+                baselineVariance: buf.baselineVariance,
+                isLocked: buf.isBaselineLocked,
+                savedAt: now
+            )
+        }
+    }
+
+    /// Restores previously saved baselines from disk.
+    public func restoreBaselines(_ saved: [SavedLinkBaseline]) {
+        for item in saved {
+            if var existing = buffers[item.emitterID] {
+                existing.baselineMean = item.baselineMean
+                existing.baselineVariance = max(0.35, item.baselineVariance)
+                existing.isBaselineLocked = item.isLocked
+                buffers[item.emitterID] = existing
+            } else {
+                buffers[item.emitterID] = LinkBuffer(
+                    samples: [],
+                    baselineMean: item.baselineMean,
+                    baselineVariance: max(0.35, item.baselineVariance),
+                    isBaselineLocked: item.isLocked
+                )
+            }
+        }
+    }
+
     /// Ingests a new RSSI reading for an emitter when the receiver is stationary.
     public func ingest(
         emitterID: String,

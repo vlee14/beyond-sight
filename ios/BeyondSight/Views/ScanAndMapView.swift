@@ -1,7 +1,7 @@
 import SwiftUI
 import BeyondSightPhysics
 
-/// Tab 2: AR RoomPlan / ARKit Floor Mapping & Live Ambient IoT RF Source Pinning.
+/// Tab 2: Clean RoomPlan / ARKit Apartment Mapper & Emitter Arrangement Manager.
 struct ScanAndMapView: View {
     @EnvironmentObject private var appState: AppState
     @State private var showingRoomPlanSheet: Bool = false
@@ -9,28 +9,44 @@ struct ScanAndMapView: View {
     @State private var roomPlanActive: Bool = false
     @State private var fallbackARActive: Bool = false
     @State private var scanError: String?
+    @State private var filterMode: EmitterFilter = .anchors
+
+    private enum EmitterFilter: String, CaseIterable {
+        case anchors = "Anchors"
+        case moved = "Moved"
+        case all = "All"
+    }
+
+    private var filteredEmitters: [RFEmitter] {
+        switch filterMode {
+        case .anchors:
+            return appState.sortedEmitters.filter { $0.isStationaryAnchor || $0.isUserLocked }
+        case .moved:
+            return appState.sortedEmitters.filter { $0.mobility != .stationary }
+        case .all:
+            return appState.sortedEmitters
+        }
+    }
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 14) {
-                    // AR Scan Launch Card
+                    // 1. Scan Actions
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
-                            Label("AR Room & RF Source Mapping", systemImage: "arkit")
-                                .font(.headline)
+                            Label(
+                                appState.floorPlan.walls.isEmpty ? "Map Your Apartment" : "\(appState.floorPlan.walls.count) Walls Saved",
+                                systemImage: "arkit"
+                            )
+                            .font(.headline)
                             Spacer()
-                            Text(RoomPlanCaptureView.isLiDARRoomPlanSupported ? "LiDAR Ready" : "ARKit VIO")
-                                .font(.caption2.weight(.bold))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(Color.cyan.opacity(0.2), in: Capsule())
-                                .foregroundStyle(.cyan)
+                            if let saved = appState.mapSavedAt {
+                                Text(saved.formatted(.relative(presentation: .numeric)))
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
-
-                        Text("Scan your room to map real walls & doors while CoreBluetooth passively fingerprints nearby IoT beacons. Select a beacon below, then tap its spot on the map to lock it.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
 
                         HStack(spacing: 10) {
                             if RoomPlanCaptureView.isLiDARRoomPlanSupported {
@@ -38,7 +54,7 @@ struct ScanAndMapView: View {
                                     roomPlanActive = true
                                     showingRoomPlanSheet = true
                                 } label: {
-                                    Label("Scan with RoomPlan", systemImage: "cube.transparent")
+                                    Label("LiDAR RoomPlan", systemImage: "cube.transparent")
                                         .frame(maxWidth: .infinity)
                                 }
                                 .buttonStyle(.borderedProminent)
@@ -49,114 +65,114 @@ struct ScanAndMapView: View {
                                 fallbackARActive = true
                                 showingFallbackARSheet = true
                             } label: {
-                                Label("ARKit Corner Mapper", systemImage: "viewfinder")
+                                Label("ARKit Corners", systemImage: "viewfinder")
                                     .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(.bordered)
                         }
 
                         if let scanError {
-                            Text(scanError)
-                                .font(.caption2)
-                                .foregroundStyle(.red)
+                            Text(scanError).font(.caption2).foregroundStyle(.red)
                         }
                     }
                     .padding(12)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
 
-                    // Interactive Floorplan for Emitter Pinning
+                    // 2. Interactive Tap-to-Pin Floorplan
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
-                            Text("TAP MAP TO PIN SELECTED EMITTER")
-                                .font(.caption.weight(.bold))
+                            Text("Tap map to place:")
+                                .font(.caption)
                                 .foregroundStyle(.secondary)
-                            Spacer()
                             if let selID = appState.selectedEmitterID, let em = appState.emitters[selID] {
                                 Text(em.name)
-                                    .font(.caption.weight(.semibold))
+                                    .font(.caption.weight(.bold))
                                     .foregroundStyle(.mint)
+                            } else {
+                                Text("Select a device below")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
                             }
+                            Spacer()
                         }
 
                         FloorPlanCanvasView(
                             floorPlan: appState.floorPlan,
                             rtiFrame: nil,
                             links: appState.activeLinks,
-                            emitters: appState.sortedEmitters,
+                            emitters: appState.visibleMapEmitters,
                             receiverPosition: appState.receiverPosition,
                             trajectory: appState.poseTracker.trajectory,
-                            fieldSamples: [],
                             showHeatmap: false,
-                            showFresnelZones: true,
-                            showFieldDots: false,
+                            showFresnelZones: false,
+                            showAllLabels: true,
+                            showRadarPulse: false,
                             onTapFloorPoint: { pt in
                                 if let selID = appState.selectedEmitterID {
                                     appState.pinEmitter(id: selID, at: pt)
                                 }
                             }
                         )
-                        .frame(height: 245)
+                        .frame(height: 240)
                     }
 
-                    // Discovered 2.4 GHz BLE Emitters
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text("LIVE 2.4 GHZ BLE EMITTERS (\(appState.emitters.count))")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Text(String(format: "%.1f pkt/s", appState.bleScanner.packetsPerSecond))
-                                .font(.system(.caption2, design: .monospaced))
-                                .foregroundStyle(.cyan)
+                    // 3. Clean Filtered RF Sources List
+                    VStack(alignment: .leading, spacing: 10) {
+                        Picker("Filter", selection: $filterMode) {
+                            ForEach(EmitterFilter.allCases, id: \.self) { mode in
+                                Text(mode.rawValue).tag(mode)
+                            }
                         }
+                        .pickerStyle(.segmented)
 
-                        if appState.sortedEmitters.isEmpty {
-                            Text("Listening for nearby BLE advertisements… (\(appState.bleScanner.authorizationState))")
+                        if filteredEmitters.isEmpty {
+                            Text(filterMode == .moved
+                                 ? "No moved or mobile emitters detected yet. If a tablet or phone shifts position, Beyond Sight updates its spot automatically."
+                                 : "Listening for nearby 2.4 GHz BLE devices…")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                                .padding(.vertical, 6)
                         } else {
-                            ForEach(appState.sortedEmitters.prefix(20)) { emitter in
+                            ForEach(filteredEmitters.prefix(16)) { emitter in
                                 emitterRow(emitter)
                             }
                         }
                     }
                     .padding(12)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
 
-                    // Bonjour / mDNS Local Wi-Fi IoT Devices
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("LOCAL WI-FI IOT (BONJOUR / MDNS — \(appState.localNetwork.discoveredDevices.count))")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.secondary)
-
-                        if appState.localNetwork.discoveredDevices.isEmpty {
-                            Text("Listening for HomeKit, Matter, Hue, Sonos, AirPlay, Cast, and ESPHome devices on your Wi-Fi network…")
-                                .font(.caption)
+                    // 4. Local Wi-Fi IoT (Compact)
+                    if !appState.localNetwork.discoveredDevices.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Wi-Fi IoT Devices (\(appState.localNetwork.discoveredDevices.count))")
+                                .font(.caption.weight(.bold))
                                 .foregroundStyle(.secondary)
-                        } else {
-                            ForEach(appState.localNetwork.discoveredDevices) { dev in
+                            ForEach(appState.localNetwork.discoveredDevices.prefix(8)) { dev in
                                 HStack {
-                                    Image(systemName: "wifi")
-                                        .foregroundStyle(.cyan)
-                                    VStack(alignment: .leading) {
-                                        Text(dev.name).font(.caption.weight(.semibold))
-                                        Text("\(dev.kind.rawValue) • \(dev.serviceType)")
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                    }
+                                    Image(systemName: "wifi").font(.caption).foregroundStyle(.cyan)
+                                    Text(dev.name).font(.caption.weight(.medium))
                                     Spacer()
+                                    Text(dev.kind.rawValue).font(.caption2).foregroundStyle(.secondary)
                                 }
-                                .padding(.vertical, 2)
                             }
                         }
+                        .padding(12)
+                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
                     }
-                    .padding(12)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
                 }
                 .padding()
             }
-            .navigationTitle("AR Room & RF Sources")
+            .navigationTitle("Room Map")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(role: .destructive) {
+                        appState.resetMapAndBaselines()
+                    } label: {
+                        Image(systemName: "trash")
+                    }
+                }
+            }
             .sheet(isPresented: $showingRoomPlanSheet) {
                 roomPlanSheet
             }
@@ -172,61 +188,49 @@ struct ScanAndMapView: View {
             Button {
                 appState.selectedEmitterID = emitter.id
             } label: {
-                HStack(spacing: 8) {
+                HStack(spacing: 10) {
                     Image(systemName: iconForKind(emitter.kind))
-                        .foregroundStyle(emitter.isUserLocked ? .mint : (emitter.isStationaryAnchor ? .cyan : .secondary))
-                        .frame(width: 20)
+                        .foregroundStyle(emitter.mobility == .mobile ? .purple : (emitter.isUserLocked ? .mint : .cyan))
+                        .frame(width: 22)
 
                     VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 5) {
-                            Text(emitter.name)
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.primary)
-                            if emitter.isUserLocked {
-                                Text("PINNED")
-                                    .font(.system(size: 8, weight: .bold, design: .monospaced))
-                                    .padding(.horizontal, 4)
-                                    .padding(.vertical, 1)
-                                    .background(Color.mint.opacity(0.2), in: Capsule())
-                                    .foregroundStyle(.mint)
-                            }
-                        }
                         HStack(spacing: 6) {
-                            Text("\(emitter.vendor) • \(emitter.kind.rawValue)")
-                            if let pos = emitter.position {
-                                Text(String(format: "• (%.1f, %.1f)m", pos.x, pos.y))
-                                    .foregroundStyle(.cyan)
+                            Text(emitter.name)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            if emitter.mobility != .stationary {
+                                Text(emitter.mobility.rawValue)
+                                    .font(.system(size: 9, weight: .bold))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background((emitter.mobility == .mobile ? Color.purple : Color.orange).opacity(0.22), in: Capsule())
+                                    .foregroundStyle(emitter.mobility == .mobile ? .purple : .orange)
                             }
                         }
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.secondary)
+                        Text("\(emitter.vendor) • \(Int(emitter.lastRSSI)) dBm")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                     }
                     Spacer()
                 }
             }
             .buttonStyle(.plain)
 
-            Text(String(format: "%.0f dBm", emitter.lastRSSI))
-                .font(.system(.caption2, design: .monospaced).weight(.bold))
-                .foregroundStyle(.cyan)
-
             Button {
                 appState.toggleAnchorStatus(id: emitter.id)
             } label: {
                 Image(systemName: emitter.isStationaryAnchor ? "pin.fill" : "pin.slash")
                     .font(.caption)
-                    .foregroundStyle(emitter.isStationaryAnchor ? .mint : .gray)
+                    .foregroundStyle(emitter.isStationaryAnchor ? .mint : .secondary)
             }
             .buttonStyle(.bordered)
         }
         .padding(8)
         .background(
-            RoundedRectangle(cornerRadius: 10)
+            RoundedRectangle(cornerRadius: 12)
                 .fill(isSelected ? Color.cyan.opacity(0.14) : Color.white.opacity(0.03))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10)
-                        .stroke(isSelected ? Color.cyan.opacity(0.7) : Color.clear, lineWidth: 1)
-                )
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(isSelected ? Color.cyan.opacity(0.7) : Color.clear, lineWidth: 1))
         )
     }
 
@@ -265,7 +269,7 @@ struct ScanAndMapView: View {
             .ignoresSafeArea()
 
             VStack(spacing: 10) {
-                Text("Walk slowly around the room so LiDAR captures walls while BLE maps RF sources")
+                Text("Walk slowly around your apartment — walls & RF anchors auto-save when done")
                     .font(.caption)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 12)
@@ -279,7 +283,7 @@ struct ScanAndMapView: View {
                     }
                     .buttonStyle(.bordered)
 
-                    Button("Finish & Process Room") {
+                    Button("Finish & Save Map") {
                         roomPlanActive = false
                     }
                     .buttonStyle(.borderedProminent)
@@ -303,17 +307,11 @@ struct ScanAndMapView: View {
                     .background(.ultraThinMaterial, in: Capsule())
 
                 HStack(spacing: 12) {
-                    Button("Clear") {
-                        appState.clearManualRoomCorners()
-                    }
-                    .buttonStyle(.bordered)
-
-                    Button("Drop Room Corner") {
-                        appState.addManualRoomCorner()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.cyan)
-
+                    Button("Clear") { appState.clearManualRoomCorners() }
+                        .buttonStyle(.bordered)
+                    Button("Drop Corner") { appState.addManualRoomCorner() }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.cyan)
                     Button("Done") {
                         fallbackARActive = false
                         showingFallbackARSheet = false
