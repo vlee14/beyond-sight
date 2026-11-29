@@ -63,7 +63,9 @@ export class ReplayEngine {
       this.tStart = 0;
       this.tEnd = 0;
     }
-    this.seek(this.tStart);
+    // Warm up 5s of BLE history so anchors, Hampel filter, and oscilloscope are live immediately
+    const warmStart = this.tEnd > this.tStart ? Math.min(this.tEnd, this.tStart + 5.0) : this.tStart;
+    this.seek(warmStart);
   }
 
   updateParams(partial) {
@@ -95,7 +97,7 @@ export class ReplayEngine {
         pathLossExponent: em.pathLossExponent ?? 2.4,
         isStationaryAnchor: Boolean(em.isStationaryAnchor),
         isUserLocked: Boolean(em.isUserLocked),
-        mobility: em.mobility || "Stationary",
+        mobility: "Stationary",
         lastRssi: em.lastRssi ?? em.lastRSSI ?? -85.0,
         lastSeenTs: em.lastSeenTs ?? this.tStart,
         sampleCount: 0

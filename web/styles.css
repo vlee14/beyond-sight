@@ -278,6 +278,7 @@ select option { background: #0b1321; color: var(--text); }
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
   margin-bottom: 8px;
 }
 .section-head h2 {
@@ -286,8 +287,16 @@ select option { background: #0b1321; color: var(--text); }
   text-transform: uppercase;
   letter-spacing: 0.08em;
   color: var(--muted);
+  white-space: nowrap;
 }
-.mono-accent { font-family: ui-monospace, monospace; font-size: 11px; color: var(--cyan); }
+.mono-accent {
+  font-family: ui-monospace, monospace;
+  font-size: 11px;
+  color: var(--cyan);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 
 #scopeCanvas {
   width: 100%;
@@ -330,24 +339,37 @@ select option { background: #0b1321; color: var(--text); }
 
 .anchor-list {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 6px;
+  padding-right: 4px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.35) transparent;
+}
+.anchor-list::-webkit-scrollbar { width: 5px; }
+.anchor-list::-webkit-scrollbar-track { background: transparent; }
+.anchor-list::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.32);
+  border-radius: 999px;
 }
 .anchor-item {
   position: relative;
+  flex-shrink: 0;
   overflow: hidden;
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: 8px 10px;
+  gap: 8px;
+  padding: 8px 10px 10px;
   border-radius: 10px;
   background: rgba(255, 255, 255, 0.035);
   border: 1px solid transparent;
   cursor: pointer;
   font-size: 12px;
 }
+.anchor-item > div:first-child { min-width: 0; }
 .anchor-item.selected {
   border-color: rgba(34, 211, 238, 0.55);
   background: rgba(34, 211, 238, 0.1);
@@ -359,9 +381,26 @@ select option { background: #0b1321; color: var(--text); }
   height: 2px;
   transition: width 0.2s ease;
 }
-.anchor-name { font-weight: 600; }
-.anchor-sub { font-size: 10px; color: var(--muted); font-family: ui-monospace, monospace; }
-.anchor-z { font-family: ui-monospace, monospace; font-weight: 700; font-size: 12px; }
+.anchor-name {
+  font-weight: 600;
+  line-height: 1.25;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.anchor-sub {
+  font-size: 10px;
+  line-height: 1.3;
+  margin-top: 2px;
+  color: var(--muted);
+  font-family: ui-monospace, monospace;
+}
+.anchor-z {
+  font-family: ui-monospace, monospace;
+  font-weight: 700;
+  font-size: 12px;
+  white-space: nowrap;
+}
 
 /* Bottom Floating Controls */
 .canvas-hint {

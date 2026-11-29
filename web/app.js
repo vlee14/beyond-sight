@@ -119,6 +119,11 @@ async function loadCapture(name) {
   const jsonl = await logRes.text();
   replay.load(snapshot, jsonl);
   currentState = { ...replay.evaluate(), isArmed: true };
+  if (replay.tEnd > replay.tStart) {
+    const frac = (replay.currentTime - replay.tStart) / Math.max(1e-6, replay.tEnd - replay.tStart);
+    timeScrubber.value = String(Math.round(frac * 1000));
+    timeReadout.textContent = `${fmtTime(replay.currentTime - replay.tStart)} / ${fmtTime(replay.tEnd - replay.tStart)}`;
+  }
   renderer2D.resetView();
   renderer3D.resetView();
   isPlaying = true;
