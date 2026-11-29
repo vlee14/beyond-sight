@@ -12,11 +12,6 @@ struct ContentView: View {
                 .tabItem {
                     Label("Room Map", systemImage: "arkit")
                 }
-
-            PhysicsLabView()
-                .tabItem {
-                    Label("Lab & Sync", systemImage: "waveform.path.ecg")
-                }
         }
         .tint(.cyan)
     }

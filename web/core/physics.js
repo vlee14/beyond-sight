@@ -1,0 +1,406 @@
+/**
+ * Beyond Sight — Shared Core RF Physics Engine (ES Module)
+ *
+ * 1:1 algorithmic parity with `packages/BeyondSightPhysics` (Swift):
+ *  - Wall segment intersection & doorway exclusion
+ *  - 3-sample median-filtered per-link signal processor (BLE ch 37/38/39 ripple suppression)
+ *  - Woodbury dual Cholesky Radio Tomographic Imaging (Attenuation, Variance, Fused)
+ *  - Dynamic moving-emitter arrangement tracker
+ */
+
+export function dist2D(a, b) {
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+export function segmentIntersection(a, b, c, d) {
+  const rx = b.x - a.x, ry = b.y - a.y;
+  const sx = d.x - c.x, sy = d.y - c.y;
+  const denom = rx * sy - ry * sx;
+  if (Math.abs(denom) < 1e-9) return null;
+  const qpx = c.x - a.x, qpy = c.y - a.y;
+  const t = (qpx * sy - qpy * sx) / denom;
+  const u = (qpx * ry - qpy * rx) / denom;
+  if (t >= 0 && t <= 1 && u >= 0 && u <= 1) {
+    return { x: a.x + t * rx, y: a.y + t * ry };
+  }
+  return null;
+}
+
+export function pointToSegmentDist(p, a, b) {
+  const abx = b.x - a.x, aby = b.y - a.y;
+  const lenSq = abx * abx + aby * aby;
+  if (lenSq < 1e-12) return dist2D(p, a);
+  const t = Math.max(0, Math.min(1, ((p.x - a.x) * abx + (p.y - a.y) * aby) / lenSq));
+  return dist2D(p, { x: a.x + t * abx, y: a.y + t * aby });
+}
+
+export function countWallCrossings(a, b, floorPlan) {
+  if (!floorPlan || !floorPlan.walls) return 0;
+  const doors = floorPlan.doors || [];
+  let hits = 0;
+  for (const wall of floorPlan.walls) {
+    const hit = segmentIntersection(a, b, wall.start, wall.end);
+    if (!hit) continue;
+    let inDoor = false;
+    for (const door of doors) {
+      if (pointToSegmentDist(hit, door.start, door.end) < 0.15) {
+        inDoor = true;
+        break;
+      }
+    }
+    if (!inDoor) hits += 1;
+  }
+  return hits;
+}
+
+export function floorPlanBounds(floorPlan, padding = 0.5) {
+  const xs = [], ys = [];
+  for (const w of floorPlan?.walls || []) {
+    xs.push(w.start.x, w.end.x);
+    ys.push(w.start.y, w.end.y);
+  }
+  for (const o of floorPlan?.objects || []) {
+    xs.push(o.center.x);
+    ys.push(o.center.y);
+  }
+  if (!xs.length) {
+    return { minX: -3, maxX: 3, minY: -3, maxY: 3, width: 6, height: 6, center: { x: 0, y: 0 } };
+  }
+  const minX = Math.min(...xs) - padding;
+  const maxX = Math.max(...xs) + padding;
+  const minY = Math.min(...ys) - padding;
+  const maxY = Math.max(...ys) + padding;
+  return {
+    minX, maxX, minY, maxY,
+    width: Math.max(0.5, maxX - minX),
+    height: Math.max(0.5, maxY - minY),
+    center: { x: (minX + maxX) * 0.5, y: (minY + maxY) * 0.5 }
+  };
+}
+
+export function longestWallAlignmentAngle(floorPlan) {
+  let bestLen = 0;
+  let angle = 0;
+  for (const w of floorPlan?.walls || []) {
+    const len = dist2D(w.start, w.end);
+    if (len > bestLen && len > 0.5) {
+      bestLen = len;
+      angle = -Math.atan2(w.end.y - w.start.y, w.end.x - w.start.x);
+    }
+  }
+  return angle;
+}
+
+export function createVoxelGrid(bounds, cellSize = 0.35, maxVoxels = 420) {
+  let resolved = Math.max(0.15, cellSize);
+  let cols = Math.max(4, Math.ceil(bounds.width / resolved));
+  let rows = Math.max(4, Math.ceil(bounds.height / resolved));
+  while (cols * rows > maxVoxels) {
+    resolved *= 1.12;
+    cols = Math.max(4, Math.ceil(bounds.width / resolved));
+    rows = Math.max(4, Math.ceil(bounds.height / resolved));
+  }
+  const centers = [];
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      centers.push({
+        x: bounds.minX + (c + 0.5) * resolved,
+        y: bounds.minY + (r + 0.5) * resolved
+      });
+    }
+  }
+  return { columns: cols, rows, cellSize: resolved, origin: { x: bounds.minX, y: bounds.minY }, centers };
+}
+
+export class RFLinkProcessor {
+  constructor(options = {}) {
+    this.varianceWindowSeconds = options.varianceWindowSeconds ?? 3.0;
+    this.maxHistoryPoints = options.maxHistoryPoints ?? 80;
+    this.baselineAlpha = options.baselineAlpha ?? 0.025;
+    this.useMedian3 = options.useMedian3 ?? true;
+    this.noiseFloorDB = options.noiseFloorDB ?? 1.6;
+    this.buffers = new Map();
+  }
+
+  reset() {
+    this.buffers.clear();
+  }
+
+  restoreBaselines(saved = []) {
+    for (const item of saved) {
+      this.buffers.set(item.emitterID, {
+        rawTriplet: [],
+        samples: [],
+        baselineMean: item.baselineMean,
+        baselineVariance: Math.max(1.2, item.baselineVariance ?? 2.5),
+        isLocked: Boolean(item.isLocked)
+      });
+    }
+  }
+
+  ingest(emitterID, rssi, timestamp, phoneIsStationary = true) {
+    if (!(rssi > -115 && rssi < 0)) return;
+    let buf = this.buffers.get(emitterID);
+    if (!buf) {
+      buf = {
+        rawTriplet: [rssi],
+        samples: [{ timestamp, rssi }],
+        baselineMean: rssi,
+        baselineVariance: 2.5,
+        isLocked: false
+      };
+      this.buffers.set(emitterID, buf);
+      return;
+    }
+
+    buf.rawTriplet.push(rssi);
+    if (buf.rawTriplet.length > 3) buf.rawTriplet.shift();
+    let val = rssi;
+    if (this.useMedian3) {
+      const s = [...buf.rawTriplet].sort((a, b) => a - b);
+      val = s[Math.floor(s.length / 2)];
+    }
+
+    buf.samples.push({ timestamp, rssi: val });
+    if (buf.samples.length > this.maxHistoryPoints) {
+      buf.samples.splice(0, buf.samples.length - this.maxHistoryPoints);
+    }
+
+    if (!buf.isLocked && phoneIsStationary) {
+      const delta = val - buf.baselineMean;
+      const alpha = Math.abs(delta) > 4.0 ? this.baselineAlpha * 0.15 : this.baselineAlpha;
+      buf.baselineMean += alpha * delta;
+      buf.baselineVariance = Math.max(
+        1.2,
+        (1 - alpha) * buf.baselineVariance + alpha * Math.min(delta * delta, 36.0)
+      );
+    }
+  }
+
+  evaluateLinks(anchors, receiverPosition, floorPlan, now) {
+    const out = [];
+    const cutoff = now - this.varianceWindowSeconds;
+
+    for (const anchor of anchors) {
+      if (!anchor.position) continue;
+      const buf = this.buffers.get(anchor.id);
+      if (!buf || buf.samples.length === 0) continue;
+
+      const latest = buf.samples[buf.samples.length - 1];
+      const recent = buf.samples.filter((s) => s.timestamp >= cutoff);
+      const active = recent.length ? recent : [latest];
+      const mean = active.reduce((acc, s) => acc + s.rssi, 0) / active.length;
+
+      let variance = 0;
+      if (active.length >= 2) {
+        variance = active.reduce((acc, s) => acc + (s.rssi - mean) ** 2, 0) / (active.length - 1);
+      }
+
+      const attenuationDB = Math.max(0, buf.baselineMean - mean);
+      const noiseStd = Math.max(this.noiseFloorDB, Math.sqrt(buf.baselineVariance));
+      const motionZScore = Math.max(attenuationDB / noiseStd, (Math.sqrt(variance) / noiseStd) * 1.1);
+      const span = active.length >= 2 ? Math.max(0.2, latest.timestamp - active[0].timestamp) : this.varianceWindowSeconds;
+      const wallCrossings = countWallCrossings(anchor.position, receiverPosition, floorPlan);
+      const linkDist = Math.max(0.2, dist2D(anchor.position, receiverPosition));
+
+      out.push({
+        emitterID: anchor.id,
+        emitterName: anchor.name,
+        emitterPosition: anchor.position,
+        receiverPosition,
+        rawRSSI: latest.rssi,
+        baselineRSSI: buf.baselineMean,
+        attenuationDB,
+        rollingVariance: variance,
+        motionZScore,
+        packetRateHz: active.length / span,
+        wallCrossings,
+        isThroughWall: wallCrossings > 0,
+        maxFresnelRadiusMeters: Math.sqrt(0.1229 * linkDist * 0.25),
+        recentRSSIHistory: buf.samples.slice(-60).map((s) => s.rssi)
+      });
+    }
+
+    return out.sort((a, b) => b.motionZScore - a.motionZScore);
+  }
+}
+
+function invertSPDCholesky(a, n) {
+  const L = new Float64Array(n * n);
+  for (let i = 0; i < n; i++) {
+    for (let j = 0; j <= i; j++) {
+      let sum = a[i * n + j];
+      for (let k = 0; k < j; k++) sum -= L[i * n + k] * L[j * n + k];
+      if (i === j) {
+        if (sum <= 1e-12) return null;
+        L[i * n + j] = Math.sqrt(sum);
+      } else {
+        L[i * n + j] = sum / L[j * n + j];
+      }
+    }
+  }
+  const inv = new Float64Array(n * n);
+  const y = new Float64Array(n);
+  const x = new Float64Array(n);
+  for (let col = 0; col < n; col++) {
+    for (let i = 0; i < n; i++) {
+      let sum = i === col ? 1 : 0;
+      for (let k = 0; k < i; k++) sum -= L[i * n + k] * y[k];
+      y[i] = sum / L[i * n + i];
+    }
+    for (let i = n - 1; i >= 0; i--) {
+      let sum = y[i];
+      for (let k = i + 1; k < n; k++) sum -= L[k * n + i] * x[k];
+      x[i] = sum / L[i * n + i];
+    }
+    for (let row = 0; row < n; row++) inv[row * n + col] = x[row];
+  }
+  return inv;
+}
+
+export class RTISolver {
+  constructor(config = {}) {
+    this.excessPathLengthMeters = config.excessPathLengthMeters ?? 0.28;
+    this.correlationDistanceMeters = config.correlationDistanceMeters ?? 1.25;
+    this.regularizationAlpha = config.regularizationAlpha ?? 0.65;
+    this.detectionThreshold = config.detectionThreshold ?? 0.45;
+    this.cacheKey = "";
+    this.cachedPi = null;
+  }
+
+  invalidate() {
+    this.cacheKey = "";
+    this.cachedPi = null;
+  }
+
+  solve(links, grid, mode = "variance", timestamp = 0) {
+    const m = grid.centers.length;
+    const n = links.length;
+    if (n === 0 || m === 0) {
+      return {
+        timestamp,
+        grid,
+        values: new Array(m).fill(0),
+        maxIntensity: 0,
+        peakPosition: null,
+        throughWallDetected: false,
+        activeLinkCount: 0,
+        mode
+      };
+    }
+
+    const rx = links[0].receiverPosition;
+    const key = `${grid.columns}x${grid.rows}:${rx.x.toFixed(1)},${rx.y.toFixed(1)}:` +
+      links.map((l) => `${l.emitterID}@${l.emitterPosition.x.toFixed(1)},${l.emitterPosition.y.toFixed(1)}`).join("|");
+
+    if (key !== this.cacheKey || !this.cachedPi) {
+      this.cachedPi = this._computeProjection(links, grid);
+      this.cacheKey = key;
+    }
+
+    const y = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      const l = links[i];
+      if (mode === "attenuation") {
+        y[i] = Math.max(0, l.attenuationDB);
+      } else if (mode === "variance") {
+        y[i] = Math.max(0, Math.sqrt(l.rollingVariance));
+      } else {
+        y[i] = 0.55 * Math.max(0, l.attenuationDB) + 0.45 * Math.max(0, Math.sqrt(l.rollingVariance) * 1.4);
+      }
+    }
+
+    const values = new Array(m);
+    let maxVal = 0;
+    let maxIdx = -1;
+    const pi = this.cachedPi;
+
+    for (let row = 0; row < m; row++) {
+      let acc = 0;
+      const offset = row * n;
+      for (let col = 0; col < n; col++) acc += pi[offset + col] * y[col];
+      const clamped = Math.max(0, acc);
+      values[row] = clamped;
+      if (clamped > maxVal) {
+        maxVal = clamped;
+        maxIdx = row;
+      }
+    }
+
+    const throughWallDetected = links.some(
+      (l) => l.isThroughWall && l.motionZScore >= 2.5 && (l.attenuationDB >= 3.0 || l.rollingVariance >= 6.0)
+    );
+
+    return {
+      timestamp,
+      grid,
+      values,
+      maxIntensity: maxVal,
+      peakPosition: maxIdx >= 0 && maxVal >= this.detectionThreshold ? grid.centers[maxIdx] : null,
+      throughWallDetected,
+      activeLinkCount: n,
+      mode
+    };
+  }
+
+  _computeProjection(links, grid) {
+    const n = links.length;
+    const m = grid.centers.length;
+    const centers = grid.centers;
+    const nz = Array.from({ length: n }, () => []);
+    const lambda = this.excessPathLengthMeters;
+
+    for (let i = 0; i < n; i++) {
+      const e = links[i].emitterPosition;
+      const r = links[i].receiverPosition;
+      const d = Math.max(0.25, dist2D(e, r));
+      const base = 1 / Math.sqrt(d);
+      for (let j = 0; j < m; j++) {
+        const v = centers[j];
+        const excess = dist2D(e, v) + dist2D(r, v) - d;
+        if (excess <= lambda) {
+          const taper = 0.5 * (1 + Math.cos((Math.PI * Math.max(0, excess)) / Math.max(1e-6, lambda)));
+          nz[i].push([j, base * (0.35 + 0.65 * taper)]);
+        }
+      }
+    }
+
+    const invDelta = 1 / Math.max(0.15, this.correlationDistanceMeters);
+    const B = new Float64Array(m * n);
+    for (let j = 0; j < m; j++) {
+      const vj = centers[j];
+      const bRow = j * n;
+      for (let i = 0; i < n; i++) {
+        let sum = 0;
+        for (const [k, wik] of nz[i]) {
+          sum += Math.exp(-dist2D(vj, centers[k]) * invDelta) * wik;
+        }
+        B[bRow + i] = sum;
+      }
+    }
+
+    const S = new Float64Array(n * n);
+    for (let i = 0; i < n; i++) {
+      for (let col = 0; col < n; col++) {
+        let sum = 0;
+        for (const [k, wik] of nz[i]) sum += wik * B[k * n + col];
+        if (i === col) sum += this.regularizationAlpha;
+        S[i * n + col] = sum;
+      }
+    }
+
+    const Sinv = invertSPDCholesky(S, n);
+    if (!Sinv) return new Float64Array(m * n);
+
+    const pi = new Float64Array(m * n);
+    for (let j = 0; j < m; j++) {
+      const rowOff = j * n;
+      for (let col = 0; col < n; col++) {
+        let sum = 0;
+        for (let k = 0; k < n; k++) sum += B[rowOff + k] * Sinv[k * n + col];
+        pi[rowOff + col] = sum;
+      }
+    }
+    return pi;
+  }
+}

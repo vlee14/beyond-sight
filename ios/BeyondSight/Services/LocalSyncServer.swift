@@ -11,6 +11,7 @@ final class LocalSyncServer: ObservableObject {
     @Published private(set) var requestsServed: Int = 0
 
     var statusProvider: (() -> Data)?
+    var liveProvider: (() -> Data)?
     var snapshotProvider: (() -> Data)?
     var logsProvider: (() -> Data)?
     var onClearLogs: (() -> Void)?
@@ -88,7 +89,11 @@ final class LocalSyncServer: ObservableObject {
             let path = parts.count >= 2 ? String(parts[1]) : "/"
 
             let (statusCode, contentType, body): (String, String, Data)
-            if path.hasPrefix("/snapshot") {
+            if path.hasPrefix("/live") {
+                statusCode = "200 OK"
+                contentType = "application/json; charset=utf-8"
+                body = self.liveProvider?() ?? self.snapshotProvider?() ?? Data("{}".utf8)
+            } else if path.hasPrefix("/snapshot") {
                 statusCode = "200 OK"
                 contentType = "application/json; charset=utf-8"
                 body = self.snapshotProvider?() ?? Data("{}".utf8)

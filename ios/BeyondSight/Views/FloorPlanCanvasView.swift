@@ -176,32 +176,22 @@ struct FloorPlanCanvasView: View {
                     )
                 )
 
-                // Compact visual legend + reset zoom pill
-                HStack(spacing: 10) {
-                    legendDot(color: .mint, text: "Anchor")
-                    legendDot(color: .orange, text: "Moved")
-                    legendDot(color: .purple, text: "Mobile")
-                    legendDot(color: .red, text: "Motion")
-                    if zoomScale != 1.0 || panOffset != .zero {
-                        Spacer()
-                        Button("Reset View") {
-                            withAnimation(.easeOut(duration: 0.2)) {
-                                zoomScale = 1.0
-                                committedZoom = 1.0
-                                panOffset = .zero
-                                committedPan = .zero
-                            }
+                // Minimal reset-view button only when zoomed/panned
+                if zoomScale != 1.0 || panOffset != .zero {
+                    Button("Reset View") {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            zoomScale = 1.0
+                            committedZoom = 1.0
+                            panOffset = .zero
+                            committedPan = .zero
                         }
-                        .font(.system(size: 10, weight: .bold))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(.ultraThinMaterial, in: Capsule())
                     }
+                    .font(.system(size: 10, weight: .bold))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .padding(12)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(Color.black.opacity(0.42), in: Capsule())
-                .padding(10)
             }
             .clipShape(RoundedRectangle(cornerRadius: 20))
             .overlay(
@@ -237,13 +227,6 @@ struct FloorPlanCanvasView: View {
                         committedPan = panOffset
                     }
             )
-        }
-    }
-
-    private func legendDot(color: Color, text: String) -> some View {
-        HStack(spacing: 4) {
-            Circle().fill(color).frame(width: 6, height: 6)
-            Text(text).font(.system(size: 9, weight: .medium)).foregroundStyle(.white.opacity(0.75))
         }
     }
 
@@ -378,7 +361,6 @@ struct FloorPlanCanvasView: View {
 
     private func drawEmitters(context: inout GraphicsContext, vp: ViewportTransform) {
         let disruptedIDs = Set(links.filter { $0.motionZScore >= 1.6 }.map(\.emitterID))
-        let topLabelIDs = Set(emitters.sorted { $0.lastRSSI > $1.lastRSSI }.prefix(5).map(\.id))
 
         for emitter in emitters {
             guard let pos = emitter.position else { continue }
@@ -399,8 +381,8 @@ struct FloorPlanCanvasView: View {
             let dot = Path(ellipseIn: CGRect(x: pt.x - 4.5, y: pt.y - 4.5, width: 9, height: 9))
             context.fill(dot, with: .color(color))
 
-            // Only show labels for important/pinned/disrupted/moved emitters to keep map clean
-            let shouldLabel = showAllLabels || emitter.isUserLocked || emitter.mobility != .stationary || disruptedIDs.contains(emitter.id) || topLabelIDs.contains(emitter.id)
+            // Only draw labels when explicitly requested or user-pinned
+            let shouldLabel = showAllLabels || emitter.isUserLocked || disruptedIDs.contains(emitter.id)
             if shouldLabel {
                 let shortName = emitter.name.count > 14 ? String(emitter.name.prefix(13)) + "…" : emitter.name
                 let label = Text(shortName)

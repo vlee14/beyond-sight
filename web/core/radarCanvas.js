@@ -1,0 +1,323 @@
+/**
+ * Beyond Sight — Shared High-DPI Radar & Floorplan Canvas Renderer (Web)
+ *
+ * Matches the iOS `FloorPlanCanvasView`:
+ *  - Auto-aligns the longest RoomPlan wall horizontally
+ *  - Smooth zoom & drag pan
+ *  - Animated live RF pulse ring
+ *  - Multi-stop glowing RTI heatmap + clean architectural walls & doors
+ *  - Decluttered emitters & optional disrupted Fresnel beams
+ */
+
+import { dist2D, longestWallAlignmentAngle } from "./physics.js";
+
+export class RadarCanvasRenderer {
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.ctx = canvas.getContext("2d");
+    this.zoom = 1.0;
+    this.panX = 0;
+    this.panY = 0;
+    this.dragging = false;
+    this.lastMouse = null;
+    this._bindInteractions();
+  }
+
+  resetView() {
+    this.zoom = 1.0;
+    this.panX = 0;
+    this.panY = 0;
+  }
+
+  _bindInteractions() {
+    this.canvas.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.1 : 0.91;
+      this.zoom = Math.max(0.55, Math.min(4.0, this.zoom * factor));
+    }, { passive: false });
+
+    this.canvas.addEventListener("mousedown", (e) => {
+      this.dragging = true;
+      this.lastMouse = { x: e.clientX, y: e.clientY };
+    });
+
+    window.addEventListener("mouseup", () => {
+      this.dragging = false;
+      this.lastMouse = null;
+    });
+
+    window.addEventListener("mousemove", (e) => {
+      if (!this.dragging || !this.lastMouse) return;
+      this.panX += e.clientX - this.lastMouse.x;
+      this.panY += e.clientY - this.lastMouse.y;
+      this.lastMouse = { x: e.clientX, y: e.clientY };
+    });
+
+    this.canvas.addEventListener("dblclick", () => this.resetView());
+  }
+
+  render(state) {
+    const {
+      floorPlan,
+      rtiFrame,
+      links = [],
+      emitters = [],
+      receiverPosition = { x: 0, y: 0 },
+      showLinks = false,
+      showFresnel = false,
+      showLabels = false,
+      isArmed = true,
+      nowMs = performance.now()
+    } = state;
+
+    const rect = this.canvas.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    const w = Math.max(200, Math.floor(rect.width));
+    const h = Math.max(200, Math.floor(rect.height));
+    if (this.canvas.width !== Math.floor(w * dpr) || this.canvas.height !== Math.floor(h * dpr)) {
+      this.canvas.width = Math.floor(w * dpr);
+      this.canvas.height = Math.floor(h * dpr);
+    }
+
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.scale(dpr, dpr);
+
+    // Background radial radar gradient
+    const bg = ctx.createRadialGradient(w * 0.5, h * 0.5, 20, w * 0.5, h * 0.5, Math.max(w, h) * 0.65);
+    bg.addColorStop(0, "#0d1a2a");
+    bg.addColorStop(1, "#060b13");
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, w, h);
+
+    // Compute horizontal wall alignment transform
+    const angle = longestWallAlignmentAngle(floorPlan);
+    const cosA = Math.cos(angle);
+    const sinA = Math.sin(angle);
+
+    const rawXs = [], rawYs = [];
+    for (const wall of floorPlan?.walls || []) {
+      rawXs.push(wall.start.x, wall.end.x);
+      rawYs.push(wall.start.y, wall.end.y);
+    }
+    const pivot = rawXs.length
+      ? { x: (Math.min(...rawXs) + Math.max(...rawXs)) * 0.5, y: (Math.min(...rawYs) + Math.max(...rawYs)) * 0.5 }
+      : receiverPosition;
+
+    const rot = (pt) => {
+      const dx = pt.x - pivot.x, dy = pt.y - pivot.y;
+      return { x: pivot.x + dx * cosA - dy * sinA, y: pivot.y + dx * sinA + dy * cosA };
+    };
+
+    const dxs = [], dys = [];
+    if (floorPlan?.walls?.length) {
+      for (const wall of floorPlan.walls) {
+        const a = rot(wall.start), b = rot(wall.end);
+        dxs.push(a.x, b.x); dys.push(a.y, b.y);
+      }
+      for (const o of floorPlan.objects || []) {
+        const c = rot(o.center);
+        dxs.push(c.x); dys.push(c.y);
+      }
+    } else {
+      const r = rot(receiverPosition);
+      dxs.push(r.x - 3, r.x + 3); dys.push(r.y - 3, r.y + 3);
+    }
+
+    const padM = 0.85;
+    const minX = (dxs.length ? Math.min(...dxs) : -3) - padM;
+    const maxX = (dxs.length ? Math.max(...dxs) : 3) + padM;
+    const minY = (dys.length ? Math.min(...dys) : -3) - padM;
+    const maxY = (dys.length ? Math.max(...dys) : 3) + padM;
+    const bw = Math.max(1, maxX - minX);
+    const bh = Math.max(1, maxY - minY);
+
+    const padPx = 28;
+    const baseScale = Math.min((w - padPx * 2) / bw, (h - padPx * 2) / bh);
+    const scale = baseScale * this.zoom;
+    const offsetX = (w - bw * scale) * 0.5 + this.panX;
+    const offsetY = (h - bh * scale) * 0.5 - this.panY;
+
+    const displayToScreen = (r) => ({
+      x: (r.x - minX) * scale + offsetX,
+      y: h - ((r.y - minY) * scale + offsetY)
+    });
+    const toScreen = (pt) => displayToScreen(rot(pt));
+
+    // 1. Subtle 1-meter architectural grid
+    ctx.strokeStyle = "rgba(255,255,255,0.045)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let gx = Math.floor(minX); gx <= Math.ceil(maxX); gx++) {
+      const p1 = displayToScreen({ x: gx, y: minY });
+      const p2 = displayToScreen({ x: gx, y: maxY });
+      ctx.moveTo(p1.x, p1.y); ctx.lineTo(p2.x, p2.y);
+    }
+    for (let gy = Math.floor(minY); gy <= Math.ceil(maxY); gy++) {
+      const p1 = displayToScreen({ x: minX, y: gy });
+      const p2 = displayToScreen({ x: maxX, y: gy });
+      ctx.moveTo(p1.x, p1.y); ctx.lineTo(p2.x, p2.y);
+    }
+    ctx.stroke();
+
+    // 2. Animated pulse ring from iPhone
+    const rxScreen = toScreen(receiverPosition);
+    const phase = (nowMs % 3000) / 3000;
+    const pulseR = (0.3 + phase * 5.0) * scale;
+    ctx.beginPath();
+    ctx.arc(rxScreen.x, rxScreen.y, pulseR, 0, Math.PI * 2);
+    ctx.strokeStyle = `rgba(45, 212, 240, ${(1 - phase) * 0.25})`;
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    // 3. Glowing RTI Heatmap
+    if (isArmed && rtiFrame && rtiFrame.values?.length) {
+      const normDenom = Math.max(0.75, rtiFrame.maxIntensity || 0.75);
+      const rad = rtiFrame.grid.cellSize * scale * 1.25;
+      for (let i = 0; i < rtiFrame.values.length; i++) {
+        const v = rtiFrame.values[i];
+        if (v < 0.14) continue;
+        const t = Math.min(1, v / normDenom);
+        const pt = toScreen(rtiFrame.grid.centers[i]);
+        const grad = ctx.createRadialGradient(pt.x, pt.y, 1, pt.x, pt.y, rad);
+        const rgb = t < 0.45 ? "34,211,238" : t < 0.75 ? "251,146,60" : "248,113,113";
+        grad.addColorStop(0, `rgba(${rgb},${0.16 + 0.42 * t})`);
+        grad.addColorStop(1, `rgba(${rgb},0)`);
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, rad, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // 4. Furniture outlines
+    for (const obj of floorPlan?.objects || []) {
+      const c = toScreen(obj.center);
+      const ow = obj.width * scale;
+      const oh = obj.depth * scale;
+      ctx.fillStyle = "rgba(255,255,255,0.05)";
+      ctx.strokeStyle = "rgba(255,255,255,0.16)";
+      ctx.lineWidth = 1;
+      ctx.fillRect(c.x - ow * 0.5, c.y - oh * 0.5, ow, oh);
+      ctx.strokeRect(c.x - ow * 0.5, c.y - oh * 0.5, ow, oh);
+    }
+
+    // 5. Links & optional Fresnel zones
+    for (const link of links) {
+      const p1 = toScreen(link.receiverPosition);
+      const p2 = toScreen(link.emitterPosition);
+      const disrupted = link.motionZScore >= 1.8;
+      if (!showLinks && !disrupted) continue;
+
+      if (!disrupted) {
+        ctx.strokeStyle = "rgba(45, 212, 240, 0.12)";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(p1.x, p1.y); ctx.lineTo(p2.x, p2.y);
+        ctx.stroke();
+        continue;
+      }
+
+      const color = link.motionZScore >= 2.5 ? (link.isThroughWall ? "#f87171" : "#fb923c") : "#facc15";
+      if (showFresnel) {
+        const midX = (p1.x + p2.x) * 0.5;
+        const midY = (p1.y + p2.y) * 0.5;
+        const len = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+        const ang = Math.atan2(p2.y - p1.y, p2.x - p1.x);
+        const minor = Math.max(8, (link.maxFresnelRadiusMeters || 0.35) * scale);
+        ctx.save();
+        ctx.translate(midX, midY);
+        ctx.rotate(ang);
+        ctx.beginPath();
+        ctx.ellipse(0, 0, len * 0.5, minor, 0, 0, Math.PI * 2);
+        ctx.fillStyle = link.isThroughWall ? "rgba(248,113,113,0.12)" : "rgba(251,146,60,0.12)";
+        ctx.fill();
+        ctx.strokeStyle = color;
+        ctx.setLineDash([4, 4]);
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.moveTo(p1.x, p1.y); ctx.lineTo(p2.x, p2.y);
+      ctx.stroke();
+    }
+
+    // 6. Walls & Doorways
+    ctx.strokeStyle = "rgba(241, 245, 249, 0.92)";
+    ctx.lineWidth = 3.5;
+    ctx.lineCap = "round";
+    for (const wall of floorPlan?.walls || []) {
+      const a = toScreen(wall.start);
+      const b = toScreen(wall.end);
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y);
+      ctx.stroke();
+    }
+    for (const door of floorPlan?.doors || []) {
+      const a = toScreen(door.start);
+      const b = toScreen(door.end);
+      ctx.strokeStyle = "#08101c";
+      ctx.lineWidth = 5;
+      ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+      ctx.save();
+      ctx.strokeStyle = "rgba(45, 212, 240, 0.7)";
+      ctx.lineWidth = 1.6;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+      ctx.restore();
+    }
+
+    // 7. Emitters (clean minimal dots, optional labels)
+    for (const em of emitters) {
+      if (!em.position) continue;
+      const p = toScreen(em.position);
+      const mob = em.mobility || "Stationary";
+      const color = mob === "Moving" ? "#c084fc" : mob === "Relocated" ? "#fb923c" : em.isUserLocked ? "#34d399" : "#38bdf8";
+
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      if (showLabels || em.isUserLocked) {
+        ctx.font = "600 10px ui-sans-serif, system-ui, sans-serif";
+        ctx.fillStyle = "rgba(241,245,249,0.85)";
+        ctx.textAlign = "center";
+        const label = em.name.length > 16 ? em.name.slice(0, 15) + "…" : em.name;
+        ctx.fillText(label, p.x, p.y - 10);
+      }
+    }
+
+    // 8. Peak Motion Reticle
+    if (isArmed && rtiFrame?.peakPosition) {
+      const pk = toScreen(rtiFrame.peakPosition);
+      const r = 13 + 4 * Math.sin(phase * Math.PI * 2);
+      ctx.strokeStyle = "#f87171";
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.arc(pk.x, pk.y, r, 0, Math.PI * 2);
+      ctx.stroke();
+
+      const d = dist2D(receiverPosition, rtiFrame.peakPosition);
+      ctx.font = "700 10px ui-monospace, monospace";
+      ctx.fillStyle = "#fb923c";
+      ctx.textAlign = "center";
+      ctx.fillText(`MOTION ${d.toFixed(1)}m`, pk.x, pk.y - r - 6);
+    }
+
+    // 9. iPhone Receiver Dot
+    ctx.fillStyle = "rgba(45, 212, 240, 0.25)";
+    ctx.beginPath(); ctx.arc(rxScreen.x, rxScreen.y, 11, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = "#22d3ee";
+    ctx.lineWidth = 2.2;
+    ctx.stroke();
+    ctx.fillStyle = "#ffffff";
+    ctx.beginPath(); ctx.arc(rxScreen.x, rxScreen.y, 4, 0, Math.PI * 2); ctx.fill();
+
+    ctx.restore();
+  }
+}

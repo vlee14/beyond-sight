@@ -1,0 +1,169 @@
+/**
+ * Beyond Sight — Offline JSONL Replay Engine
+ *
+ * Replays captured `snapshot.json` + `session_log.jsonl` through the exact shared
+ * `RFLinkProcessor` + `RTISolver` core so you can scrub time, adjust noise/filter
+ * parameters, and evaluate detection accuracy on real apartment recordings.
+ */
+
+import {
+  RFLinkProcessor,
+  RTISolver,
+  createVoxelGrid,
+  floorPlanBounds
+} from "./physics.js";
+
+export class ReplayEngine {
+  constructor() {
+    this.snapshot = null;
+    this.bleEvents = [];
+    this.tStart = 0;
+    this.tEnd = 0;
+    this.currentTime = 0;
+    this.cursor = 0;
+
+    this.processor = new RFLinkProcessor();
+    this.solver = new RTISolver();
+    this.emitterMap = new Map();
+    this.receiverPosition = { x: 0, y: 0 };
+
+    // Live-tunable parameters
+    this.params = {
+      rtiMode: "variance",
+      useMedian3: true,
+      minRSSI: -78,
+      noiseFloorDB: 1.6,
+      maxAnchors: 8
+    };
+  }
+
+  load(snapshot, jsonlText) {
+    this.snapshot = snapshot;
+    this.receiverPosition = snapshot?.receiverPosition || { x: 0, y: 0 };
+    this.bleEvents = [];
+
+    for (const raw of (jsonlText || "").split(/\r?\n/)) {
+      const line = raw.trim();
+      if (!line) continue;
+      try {
+        const evt = JSON.parse(line);
+        if (evt.type === "ble") this.bleEvents.push(evt);
+      } catch {
+        // skip malformed line
+      }
+    }
+    this.bleEvents.sort((a, b) => a.ts - b.ts);
+
+    if (this.bleEvents.length) {
+      this.tStart = this.bleEvents[0].ts;
+      this.tEnd = this.bleEvents[this.bleEvents.length - 1].ts;
+    } else {
+      this.tStart = 0;
+      this.tEnd = 0;
+    }
+    this.seek(this.tStart);
+  }
+
+  updateParams(partial) {
+    Object.assign(this.params, partial);
+    this.processor.useMedian3 = this.params.useMedian3;
+    this.processor.noiseFloorDB = this.params.noiseFloorDB;
+    this.solver.invalidate();
+    const target = this.currentTime;
+    this.seek(target);
+  }
+
+  seek(targetTime) {
+    const clamped = Math.max(this.tStart, Math.min(this.tEnd, targetTime));
+    this.processor = new RFLinkProcessor({
+      useMedian3: this.params.useMedian3,
+      noiseFloorDB: this.params.noiseFloorDB
+    });
+    if (this.snapshot?.baselines) {
+      this.processor.restoreBaselines(this.snapshot.baselines);
+    }
+    this.solver.invalidate();
+
+    this.emitterMap.clear();
+    const fpBounds = floorPlanBounds(this.snapshot?.floorPlan, 2.5);
+    for (const em of this.snapshot?.emitters || []) {
+      // Softly clamp legacy unclamped positions from older captures into apartment vicinity
+      let pos = em.position ? { ...em.position } : null;
+      if (pos) {
+        pos.x = Math.max(fpBounds.minX, Math.min(fpBounds.maxX, pos.x));
+        pos.y = Math.max(fpBounds.minY, Math.min(fpBounds.maxY, pos.y));
+      }
+      this.emitterMap.set(em.id, { ...em, position: pos, sampleCount: 0 });
+    }
+
+    this.cursor = 0;
+    this.currentTime = this.tStart;
+    this.advanceTo(clamped);
+  }
+
+  advanceBy(deltaSeconds) {
+    if (this.tEnd <= this.tStart) return this.evaluate();
+    let next = this.currentTime + deltaSeconds;
+    if (next > this.tEnd) {
+      this.seek(this.tStart);
+      next = this.tStart;
+    }
+    return this.advanceTo(next);
+  }
+
+  advanceTo(targetTime) {
+    this.currentTime = Math.max(this.tStart, Math.min(this.tEnd, targetTime));
+    while (this.cursor < this.bleEvents.length && this.bleEvents[this.cursor].ts <= this.currentTime) {
+      const evt = this.bleEvents[this.cursor++];
+      this.receiverPosition = { x: evt.rxX, y: evt.rxY };
+      let em = this.emitterMap.get(evt.id);
+      if (em) {
+        em.lastRSSI = evt.rssi;
+        em.lastSeenTs = evt.ts;
+        em.sampleCount += 1;
+      }
+      this.processor.ingest(evt.id, evt.rssi, evt.ts, evt.still !== false);
+    }
+    return this.evaluate();
+  }
+
+  getActiveAnchors() {
+    const out = [];
+    for (const em of this.emitterMap.values()) {
+      if (!em.position) continue;
+      const fresh = em.lastSeenTs !== undefined && (this.currentTime - em.lastSeenTs) < 15.0;
+      const strong = (em.lastRSSI ?? -100) >= this.params.minRSSI;
+      if (em.isUserLocked || (fresh && strong && em.sampleCount >= 3)) {
+        out.push(em);
+      }
+    }
+    out.sort((a, b) => {
+      if (a.isUserLocked !== b.isUserLocked) return a.isUserLocked ? -1 : 1;
+      const aNamed = !a.name.startsWith("RF Beacon") && !a.name.startsWith("BLE 0x");
+      const bNamed = !b.name.startsWith("RF Beacon") && !b.name.startsWith("BLE 0x");
+      if (aNamed !== bNamed) return aNamed ? -1 : 1;
+      return (b.lastRSSI ?? -100) - (a.lastRSSI ?? -100);
+    });
+    return out.slice(0, this.params.maxAnchors);
+  }
+
+  evaluate() {
+    const floorPlan = this.snapshot?.floorPlan || { walls: [], doors: [], objects: [] };
+    const anchors = this.getActiveAnchors();
+    const links = this.processor.evaluateLinks(anchors, this.receiverPosition, floorPlan, this.currentTime);
+    const bounds = floorPlanBounds(floorPlan, 0.5);
+    const grid = createVoxelGrid(bounds, 0.35, 420);
+    const rtiFrame = this.solver.solve(links, grid, this.params.rtiMode, this.currentTime);
+
+    return {
+      floorPlan,
+      receiverPosition: this.receiverPosition,
+      emitters: anchors,
+      links,
+      rtiFrame,
+      currentTime: this.currentTime,
+      duration: Math.max(0, this.tEnd - this.tStart),
+      elapsed: Math.max(0, this.currentTime - this.tStart)
+    };
+  }
+}

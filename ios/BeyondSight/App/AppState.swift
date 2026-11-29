@@ -50,6 +50,7 @@ final class AppState: ObservableObject {
     // Thread-safe cached payloads for LocalSyncServer background reads.
     private let cacheLock = NSLock()
     private var cachedStatusJSON: Data = Data("{\"status\":\"starting\"}\n".utf8)
+    private var cachedLiveJSON: Data = Data("{}\n".utf8)
     private var cachedSnapshotJSON: Data = Data("{}\n".utf8)
 
     init() {
@@ -305,6 +306,13 @@ final class AppState: ObservableObject {
             self.cacheLock.unlock()
             return data
         }
+        syncServer.liveProvider = { [weak self] in
+            guard let self else { return Data("{}".utf8) }
+            self.cacheLock.lock()
+            let data = self.cachedLiveJSON
+            self.cacheLock.unlock()
+            return data
+        }
         syncServer.snapshotProvider = { [weak self] in
             guard let self else { return Data("{}".utf8) }
             self.cacheLock.lock()
@@ -548,12 +556,40 @@ final class AppState: ObservableObject {
             )
         }
         rtiFrame = frame
+        refreshLiveStreamPayload(frame: frame, links: links)
 
         if now - lastRTILogTime >= 1.0 {
             lastRTILogTime = now
             telemetryLogger.logRTISummary(frame: frame, topLinks: links)
             refreshCachedSyncPayloads()
         }
+    }
+
+    private func refreshLiveStreamPayload(frame: RTIFrame, links: [RFLinkState]) {
+        struct LiveDTO: Codable {
+            let timestamp: Date
+            let imuStationary: Bool
+            let floorPlan: FloorPlan
+            let receiverPosition: Point2D
+            let emitters: [RFEmitter]
+            let activeLinks: [RFLinkState]
+            let rtiFrame: RTIFrame
+        }
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .iso8601
+        let dto = LiveDTO(
+            timestamp: Date(),
+            imuStationary: motionGate.isStationary,
+            floorPlan: floorPlan,
+            receiverPosition: receiverPosition,
+            emitters: visibleMapEmitters,
+            activeLinks: links,
+            rtiFrame: frame
+        )
+        guard let data = try? enc.encode(dto) else { return }
+        cacheLock.lock()
+        cachedLiveJSON = data
+        cacheLock.unlock()
     }
 
     private func refreshCachedSyncPayloads() {
