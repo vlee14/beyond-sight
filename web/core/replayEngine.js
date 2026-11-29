@@ -143,7 +143,6 @@ export class ReplayEngine {
     this.solver.invalidate();
 
     this.emitterMap.clear();
-    const fpBounds = floorPlanBounds(this.snapshot?.floorPlan, 2.5);
     for (const em of this.snapshot?.emitters || []) {
       // Softly clamp legacy unclamped positions from older captures into apartment vicinity
       let pos = em.position ? { ...em.position } : null;
