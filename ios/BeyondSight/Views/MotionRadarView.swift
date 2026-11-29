@@ -6,6 +6,7 @@ import BeyondSightPhysics
 /// Path-Loss Fit, and PC Companion Sync 1 tap away in a slide-up sheet.
 struct MotionRadarView: View {
     @EnvironmentObject private var appState: AppState
+    @State private var is3DMode: Bool = true
     @State private var showFresnel: Bool = false
     @State private var showAllLabels: Bool = false
     @State private var showingLabSheet: Bool = false
@@ -16,45 +17,85 @@ struct MotionRadarView: View {
                 // 1. Minimal Single-Line Status Pill
                 topStatusHUD
 
-                // 2. Full-Height Calm Radar Canvas
-                ZStack(alignment: .topTrailing) {
-                    FloorPlanCanvasView(
-                        floorPlan: appState.floorPlan,
-                        rtiFrame: appState.rtiFrame,
-                        links: appState.activeLinks,
-                        emitters: appState.visibleMapEmitters,
-                        receiverPosition: appState.receiverPosition,
-                        trajectory: appState.poseTracker.trajectory,
-                        showHeatmap: true,
-                        showFresnelZones: showFresnel,
-                        showAllLabels: showAllLabels,
-                        showRadarPulse: true
-                    )
-
-                    Menu {
-                        Toggle("Show Fresnel Zones", isOn: $showFresnel)
-                        Toggle("Show Device Labels", isOn: $showAllLabels)
-                        Divider()
-                        Picker("RTI Mode", selection: $appState.rtiMode) {
-                            ForEach(RTIMode.allCases, id: \.self) { mode in
-                                Text(mode.rawValue).tag(mode)
-                            }
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis.circle.fill")
-                            .font(.title3)
-                            .foregroundStyle(.white.opacity(0.85))
-                            .padding(12)
+                // 2. Full-Height Calm 2D / 3D Radar Canvas
+                ZStack {
+                    if is3DMode {
+                        FloorPlan3DSceneView(
+                            floorPlan: appState.floorPlan,
+                            rtiFrame: appState.rtiFrame,
+                            links: appState.activeLinks,
+                            emitters: appState.visibleMapEmitters,
+                            receiverPosition: appState.receiverPosition,
+                            isArmed: appState.motionGate.isStationary
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 20))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 20)
+                                .stroke(Color.cyan.opacity(0.28), lineWidth: 1)
+                        )
+                    } else {
+                        FloorPlanCanvasView(
+                            floorPlan: appState.floorPlan,
+                            rtiFrame: appState.rtiFrame,
+                            links: appState.activeLinks,
+                            emitters: appState.visibleMapEmitters,
+                            receiverPosition: appState.receiverPosition,
+                            trajectory: appState.poseTracker.trajectory,
+                            showHeatmap: true,
+                            showFresnelZones: showFresnel,
+                            showAllLabels: showAllLabels,
+                            showRadarPulse: true
+                        )
                     }
 
-                    if let toast = appState.toastMessage {
-                        Text(toast)
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
+                    // Top-left 2D / 3D toggle + Top-right options menu
+                    VStack {
+                        HStack {
+                            HStack(spacing: 2) {
+                                Button("2D") { is3DMode = false }
+                                    .font(.caption.weight(.bold))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(!is3DMode ? Color.cyan.opacity(0.28) : Color.clear, in: Capsule())
+                                    .foregroundStyle(!is3DMode ? .cyan : .secondary)
+
+                                Button("3D") { is3DMode = true }
+                                    .font(.caption.weight(.bold))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(is3DMode ? Color.cyan.opacity(0.28) : Color.clear, in: Capsule())
+                                    .foregroundStyle(is3DMode ? .cyan : .secondary)
+                            }
+                            .padding(3)
                             .background(.ultraThinMaterial, in: Capsule())
-                            .frame(maxWidth: .infinity, alignment: .center)
-                            .padding(.top, 12)
+
+                            Spacer()
+
+                            Menu {
+                                Toggle("Show Fresnel Zones", isOn: $showFresnel)
+                                Toggle("Show Device Labels", isOn: $showAllLabels)
+                                Divider()
+                                Picker("RTI Mode", selection: $appState.rtiMode) {
+                                    ForEach(RTIMode.allCases, id: \.self) { mode in
+                                        Text(mode.rawValue).tag(mode)
+                                    }
+                                }
+                            } label: {
+                                Image(systemName: "ellipsis.circle.fill")
+                                    .font(.title3)
+                                    .foregroundStyle(.white.opacity(0.85))
+                            }
+                        }
+                        .padding(12)
+
+                        if let toast = appState.toastMessage {
+                            Text(toast)
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(.ultraThinMaterial, in: Capsule())
+                        }
+                        Spacer()
                     }
                 }
                 .frame(maxHeight: .infinity)

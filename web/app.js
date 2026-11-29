@@ -1,10 +1,15 @@
 import { RadarCanvasRenderer } from "./core/radarCanvas.js";
+import { Radar3DRenderer } from "./core/radar3D.js";
 import { ReplayEngine } from "./core/replayEngine.js";
 
 const radarCanvas = document.getElementById("radarCanvas");
 const scopeCanvas = document.getElementById("scopeCanvas");
-const renderer = new RadarCanvasRenderer(radarCanvas);
+const renderer2D = new RadarCanvasRenderer(radarCanvas);
+const renderer3D = new Radar3DRenderer(radarCanvas);
 const replay = new ReplayEngine();
+
+let viewDimension = "3d"; // Default to stunning 3D reconstruction (toggleable to 2D anytime!)
+renderer3D.setEnabled(true);
 
 let appMode = "replay"; // "replay" | "live"
 let isPlaying = false;
@@ -44,6 +49,8 @@ const hudWalls = document.getElementById("hudWalls");
 const hudAnchors = document.getElementById("hudAnchors");
 const hudPeak = document.getElementById("hudPeak");
 const btnResetView = document.getElementById("btnResetView");
+const btnView2D = document.getElementById("btnView2D");
+const btnView3D = document.getElementById("btnView3D");
 const rtiModeSelect = document.getElementById("rtiModeSelect");
 const minRssiSlider = document.getElementById("minRssiSlider");
 const minRssiVal = document.getElementById("minRssiVal");
@@ -107,7 +114,8 @@ async function loadCapture(name) {
   const jsonl = await logRes.text();
   replay.load(snapshot, jsonl);
   currentState = { ...replay.evaluate(), isArmed: true };
-  renderer.resetView();
+  renderer2D.resetView();
+  renderer3D.resetView();
   isPlaying = true;
   btnPlayPause.textContent = "Pause";
   statusLabel.textContent = `Replaying ${name} (${replay.bleEvents.length} BLE pkts)`;
@@ -266,7 +274,22 @@ function updateInspectorUI() {
 btnModeReplay.addEventListener("click", () => setMode("replay"));
 btnModeLive.addEventListener("click", () => setMode("live"));
 captureSelect.addEventListener("change", () => loadCapture(captureSelect.value));
-btnResetView.addEventListener("click", () => renderer.resetView());
+btnResetView.addEventListener("click", () => {
+  renderer2D.resetView();
+  renderer3D.resetView();
+});
+
+function setViewDimension(dim) {
+  viewDimension = dim;
+  const is3D = dim === "3d";
+  renderer2D.setEnabled(!is3D);
+  renderer3D.setEnabled(is3D);
+  btnView2D.classList.toggle("active", !is3D);
+  btnView3D.classList.toggle("active", is3D);
+}
+btnView2D.addEventListener("click", () => setViewDimension("2d"));
+btnView3D.addEventListener("click", () => setViewDimension("3d"));
+setViewDimension("3d");
 
 btnPlayPause.addEventListener("click", () => {
   isPlaying = !isPlaying;
@@ -345,7 +368,8 @@ function tick(nowMs) {
     if (uiTickCounter % 6 === 0) updateInspectorUI();
   }
 
-  renderer.render({
+  const activeRenderer = viewDimension === "3d" ? renderer3D : renderer2D;
+  activeRenderer.render({
     ...currentState,
     showLinks: chkLinks.checked,
     showFresnel: chkFresnel.checked,

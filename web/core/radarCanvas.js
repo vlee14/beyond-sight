@@ -20,7 +20,12 @@ export class RadarCanvasRenderer {
     this.panY = 0;
     this.dragging = false;
     this.lastMouse = null;
+    this.enabled = false;
     this._bindInteractions();
+  }
+
+  setEnabled(enabled) {
+    this.enabled = enabled;
   }
 
   resetView() {
@@ -31,12 +36,14 @@ export class RadarCanvasRenderer {
 
   _bindInteractions() {
     this.canvas.addEventListener("wheel", (e) => {
+      if (!this.enabled) return;
       e.preventDefault();
       const factor = e.deltaY < 0 ? 1.1 : 0.91;
       this.zoom = Math.max(0.55, Math.min(4.0, this.zoom * factor));
     }, { passive: false });
 
     this.canvas.addEventListener("mousedown", (e) => {
+      if (!this.enabled) return;
       this.dragging = true;
       this.lastMouse = { x: e.clientX, y: e.clientY };
     });
@@ -47,13 +54,15 @@ export class RadarCanvasRenderer {
     });
 
     window.addEventListener("mousemove", (e) => {
-      if (!this.dragging || !this.lastMouse) return;
+      if (!this.enabled || !this.dragging || !this.lastMouse) return;
       this.panX += e.clientX - this.lastMouse.x;
       this.panY += e.clientY - this.lastMouse.y;
       this.lastMouse = { x: e.clientX, y: e.clientY };
     });
 
-    this.canvas.addEventListener("dblclick", () => this.resetView());
+    this.canvas.addEventListener("dblclick", () => {
+      if (this.enabled) this.resetView();
+    });
   }
 
   render(state) {

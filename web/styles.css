@@ -176,6 +176,30 @@ select, input[type="text"] {
   color: var(--cyan);
 }
 
+.view-toggle {
+  pointer-events: auto;
+  display: inline-flex;
+  background: rgba(7, 11, 18, 0.82);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  border-radius: 999px;
+  padding: 2px;
+  backdrop-filter: blur(8px);
+}
+.vt-btn {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 700;
+  padding: 3px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+.vt-btn.active {
+  background: rgba(34, 211, 238, 0.25);
+  color: var(--cyan);
+}
+
 .timeline-bar {
   display: flex;
   align-items: center;
