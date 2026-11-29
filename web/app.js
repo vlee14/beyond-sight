@@ -286,6 +286,12 @@ function setViewDimension(dim) {
   renderer3D.setEnabled(is3D);
   btnView2D.classList.toggle("active", !is3D);
   btnView3D.classList.toggle("active", is3D);
+  const hint = document.getElementById("canvasHint");
+  if (hint) {
+    hint.textContent = is3D
+      ? "Drag: Orbit • Right-Drag / Shift: Pan • Scroll: Zoom • Double-Click: Reset"
+      : "Drag: Pan • Scroll: Zoom at Cursor • Double-Click: Reset";
+  }
 }
 btnView2D.addEventListener("click", () => setViewDimension("2d"));
 btnView3D.addEventListener("click", () => setViewDimension("3d"));

@@ -18,48 +18,77 @@ export class Radar3DRenderer {
     this.yaw = -0.58;        // Orbit azimuth (rad)
     this.pitch = 0.62;       // Elevation angle (rad)
     this.distance = 9.5;     // Camera distance (meters)
-    this.dragging = false;
+    this.target = { x: 0, y: 0, z: 0.75 }; // Orbit/pan pivot in local 3D meters
+    this.dragMode = null;    // "orbit" | "pan" | null
     this.lastMouse = null;
     this.enabled = false;
+    this._lastRight = { x: 1, y: 0, z: 0 };
+    this._lastUp = { x: 0, y: 0, z: 1 };
     this._bindInteractions();
   }
 
   setEnabled(enabled) {
     this.enabled = enabled;
+    if (!enabled) {
+      this.dragMode = null;
+      this.lastMouse = null;
+    }
   }
 
   resetView() {
     this.yaw = -0.58;
     this.pitch = 0.62;
     this.distance = 9.5;
+    this.target = { x: 0, y: 0, z: 0.75 };
   }
 
   _bindInteractions() {
+    this.canvas.addEventListener("contextmenu", (e) => {
+      if (this.enabled) e.preventDefault();
+    });
+
     this.canvas.addEventListener("wheel", (e) => {
       if (!this.enabled) return;
       e.preventDefault();
       const factor = e.deltaY < 0 ? 0.91 : 1.1;
-      this.distance = Math.max(3.2, Math.min(24.0, this.distance * factor));
+      this.distance = Math.max(2.5, Math.min(26.0, this.distance * factor));
     }, { passive: false });
 
     this.canvas.addEventListener("mousedown", (e) => {
       if (!this.enabled) return;
-      this.dragging = true;
+      e.preventDefault();
+      if (e.button === 2 || e.button === 1 || e.shiftKey) {
+        this.dragMode = "pan";
+      } else if (e.button === 0) {
+        this.dragMode = "orbit";
+      }
       this.lastMouse = { x: e.clientX, y: e.clientY };
     });
 
     window.addEventListener("mouseup", () => {
-      this.dragging = false;
+      this.dragMode = null;
       this.lastMouse = null;
     });
 
     window.addEventListener("mousemove", (e) => {
-      if (!this.enabled || !this.dragging || !this.lastMouse) return;
+      if (!this.enabled || !this.dragMode || !this.lastMouse) return;
       const dx = e.clientX - this.lastMouse.x;
       const dy = e.clientY - this.lastMouse.y;
-      this.yaw += dx * 0.008;
-      this.pitch = Math.max(0.18, Math.min(1.42, this.pitch + dy * 0.007));
       this.lastMouse = { x: e.clientX, y: e.clientY };
+
+      if (this.dragMode === "orbit") {
+        // Natural turntable orbit: dragging right rotates the room right with your cursor
+        this.yaw -= dx * 0.007;
+        this.pitch = Math.max(0.16, Math.min(1.45, this.pitch + dy * 0.0065));
+      } else if (this.dragMode === "pan") {
+        // Screen-space pan scaled by camera distance
+        const panSpeed = this.distance * 0.0014;
+        const r = this._lastRight;
+        const u = this._lastUp;
+        this.target.x -= (r.x * dx - u.x * dy) * panSpeed;
+        this.target.y -= (r.y * dx - u.y * dy) * panSpeed;
+        this.target.z = Math.max(-0.5, Math.min(3.5, this.target.z - (r.z * dx - u.z * dy) * panSpeed));
+      }
     });
 
     this.canvas.addEventListener("dblclick", () => {
@@ -125,18 +154,19 @@ export class Radar3DRenderer {
       };
     };
 
-    // Orbit camera basis (looking at (0, 0, 0.7))
-    const targetZ = 0.75;
+    // Orbit camera basis around pan/orbit pivot `this.target`
     const cy = Math.cos(this.yaw), sy = Math.sin(this.yaw);
     const cp = Math.cos(this.pitch), sp = Math.sin(this.pitch);
     const camPos = {
-      x: this.distance * cp * sy,
-      y: -this.distance * cp * cy,
-      z: targetZ + this.distance * sp
+      x: this.target.x + this.distance * cp * sy,
+      y: this.target.y - this.distance * cp * cy,
+      z: this.target.z + this.distance * sp
     };
 
     // Forward, Right, Up camera axes
-    const fx = -camPos.x, fy = -camPos.y, fz = targetZ - camPos.z;
+    const fx = this.target.x - camPos.x;
+    const fy = this.target.y - camPos.y;
+    const fz = this.target.z - camPos.z;
     const fLen = Math.hypot(fx, fy, fz) || 1;
     const fwd = { x: fx / fLen, y: fy / fLen, z: fz / fLen };
     // Right = normalize(fwd x worldUp(0,0,1)) = (fwd.y, -fwd.x, 0)
@@ -148,6 +178,8 @@ export class Radar3DRenderer {
       y: right.z * fwd.x - right.x * fwd.z,
       z: right.x * fwd.y - right.y * fwd.x
     };
+    this._lastRight = right;
+    this._lastUp = up;
 
     const focal = Math.min(w, h) * 0.92;
     const project = (p3) => {

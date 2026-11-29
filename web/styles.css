@@ -148,8 +148,23 @@ select, input[type="text"] {
   height: 100%;
   display: block;
   cursor: grab;
+  user-select: none;
+  -webkit-user-select: none;
 }
 #radarCanvas:active { cursor: grabbing; }
+
+.canvas-hint {
+  position: absolute;
+  bottom: 12px;
+  left: 12px;
+  font-size: 11px;
+  color: rgba(226, 232, 240, 0.55);
+  background: rgba(7, 11, 18, 0.62);
+  border: 1px solid rgba(255,255,255,0.08);
+  padding: 4px 10px;
+  border-radius: 999px;
+  pointer-events: none;
+}
 
 .canvas-hud-top {
   position: absolute;

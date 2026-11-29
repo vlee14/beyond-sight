@@ -35,15 +35,29 @@ export class RadarCanvasRenderer {
   }
 
   _bindInteractions() {
+    this.canvas.addEventListener("contextmenu", (e) => {
+      if (this.enabled) e.preventDefault();
+    });
+
     this.canvas.addEventListener("wheel", (e) => {
       if (!this.enabled) return;
       e.preventDefault();
-      const factor = e.deltaY < 0 ? 1.1 : 0.91;
-      this.zoom = Math.max(0.55, Math.min(4.0, this.zoom * factor));
+      const rect = this.canvas.getBoundingClientRect();
+      const mx = e.clientX - rect.left - rect.width * 0.5;
+      const my = e.clientY - rect.top - rect.height * 0.5;
+      const oldZoom = this.zoom;
+      const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
+      const newZoom = Math.max(0.55, Math.min(4.5, oldZoom * factor));
+      const ratio = newZoom / oldZoom;
+      // Anchor zoom directly under the mouse cursor
+      this.panX = mx - (mx - this.panX) * ratio;
+      this.panY = my - (my - this.panY) * ratio;
+      this.zoom = newZoom;
     }, { passive: false });
 
     this.canvas.addEventListener("mousedown", (e) => {
       if (!this.enabled) return;
+      e.preventDefault();
       this.dragging = true;
       this.lastMouse = { x: e.clientX, y: e.clientY };
     });
