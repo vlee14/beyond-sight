@@ -1,0 +1,65 @@
+name: Build Beyond Sight iOS IPA
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  test-physics-and-build-ipa:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Run Python physics validation
+        run: python3 sim/validate_rti.py
+
+      - name: Run Swift BeyondSightPhysics unit tests
+        working-directory: packages/BeyondSightPhysics
+        run: swift test --verbose
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Build unsigned BeyondSight.app for iOS
+        working-directory: ios
+        run: |
+          xcodebuild \
+            -project BeyondSight.xcodeproj \
+            -scheme BeyondSight \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package unsigned BeyondSight.ipa (for Sideloadly / AltStore / SideStore)
+        working-directory: ios
+        run: |
+          mkdir -p dist/Payload
+          cp -R build/Build/Products/Release-iphoneos/BeyondSight.app dist/Payload/
+          cd dist
+          zip -r -y ../BeyondSight.ipa Payload
+          ls -lh ../BeyondSight.ipa
+
+      - name: Upload BeyondSight.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BeyondSight-iOS-IPA
+          path: ios/BeyondSight.ipa
+          retention-days: 30

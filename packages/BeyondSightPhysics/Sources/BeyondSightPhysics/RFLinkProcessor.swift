@@ -1,0 +1,145 @@
+import Foundation
+
+/// Processes raw per-emitter RF RSSI streams into calibrated baselines,
+/// attenuation shadows, short-window variance (VRTI), and normalized motion Z-scores.
+public final class RFLinkProcessor {
+    private struct LinkBuffer {
+        var samples: [(timestamp: TimeInterval, rssi: Double)] = []
+        var baselineMean: Double
+        var baselineVariance: Double
+        var isBaselineLocked: Bool = false
+    }
+
+    private var buffers: [String: LinkBuffer] = [:]
+    public let varianceWindowSeconds: TimeInterval
+    public let maxHistoryPoints: Int
+    public let baselineAlpha: Double
+
+    public init(
+        varianceWindowSeconds: TimeInterval = 3.0,
+        maxHistoryPoints: Int = 80,
+        baselineAlpha: Double = 0.025
+    ) {
+        self.varianceWindowSeconds = varianceWindowSeconds
+        self.maxHistoryPoints = maxHistoryPoints
+        self.baselineAlpha = baselineAlpha
+    }
+
+    public func reset() {
+        buffers.removeAll()
+    }
+
+    /// Locks all current EWMA baselines as the empty-room reference (for Attenuation RTI).
+    public func lockBaselines() {
+        for key in buffers.keys {
+            buffers[key]?.isBaselineLocked = true
+        }
+    }
+
+    /// Unlocks baselines so they adapt slowly over time.
+    public func unlockBaselines() {
+        for key in buffers.keys {
+            buffers[key]?.isBaselineLocked = false
+        }
+    }
+
+    /// Ingests a new RSSI reading for an emitter when the receiver is stationary.
+    public func ingest(
+        emitterID: String,
+        rssi: Double,
+        timestamp: TimeInterval,
+        phoneIsStationary: Bool = true
+    ) {
+        guard rssi > -115.0 && rssi < 0.0 else { return }
+
+        if var buf = buffers[emitterID] {
+            buf.samples.append((timestamp, rssi))
+            if buf.samples.count > maxHistoryPoints {
+                buf.samples.removeFirst(buf.samples.count - maxHistoryPoints)
+            }
+
+            if !buf.isBaselineLocked && phoneIsStationary {
+                let delta = rssi - buf.baselineMean
+                // Only adapt baseline quickly when perturbation is modest so a static shadow isn't immediately absorbed.
+                let effectiveAlpha = abs(delta) > 3.5 ? baselineAlpha * 0.15 : baselineAlpha
+                buf.baselineMean += effectiveAlpha * delta
+                let instVar = delta * delta
+                buf.baselineVariance = (1.0 - effectiveAlpha) * buf.baselineVariance + effectiveAlpha * min(instVar, 25.0)
+                buf.baselineVariance = max(0.35, buf.baselineVariance)
+            }
+            buffers[emitterID] = buf
+        } else {
+            buffers[emitterID] = LinkBuffer(
+                samples: [(timestamp, rssi)],
+                baselineMean: rssi,
+                baselineVariance: 1.5,
+                isBaselineLocked: false
+            )
+        }
+    }
+
+    /// Evaluates current RF link states for all positioned stationary anchors.
+    public func evaluateLinks(
+        anchors: [RFEmitter],
+        receiverPosition: Point2D,
+        floorPlan: FloorPlan,
+        now: TimeInterval
+    ) -> [RFLinkState] {
+        var states: [RFLinkState] = []
+
+        for anchor in anchors {
+            guard let emitterPos = anchor.position, let buf = buffers[anchor.id], let latest = buf.samples.last else {
+                continue
+            }
+
+            let cutoff = now - varianceWindowSeconds
+            let recent = buf.samples.filter { $0.timestamp >= cutoff }
+            let activeWindow = recent.isEmpty ? [latest] : recent
+
+            let windowValues = activeWindow.map(\.rssi)
+            let mean = windowValues.reduce(0, +) / Double(windowValues.count)
+            let variance: Double
+            if windowValues.count >= 2 {
+                let sq = windowValues.reduce(0.0) { $0 + ($1 - mean) * ($1 - mean) }
+                variance = sq / Double(windowValues.count - 1)
+            } else {
+                variance = 0.0
+            }
+
+            // Positive attenuation means signal dropped below baseline (human body shadowing).
+            let attenuation = max(0.0, buf.baselineMean - mean)
+            let noiseStd = max(0.75, buf.baselineVariance.squareRoot())
+            let shadowZ = attenuation / noiseStd
+            let varianceZ = variance.squareRoot() / noiseStd
+            let motionZ = max(shadowZ, varianceZ * 1.15)
+
+            let duration: TimeInterval
+            if let firstTs = activeWindow.first?.timestamp, activeWindow.count >= 2 {
+                duration = max(0.2, latest.timestamp - firstTs)
+            } else {
+                duration = varianceWindowSeconds
+            }
+            let rate = Double(activeWindow.count) / duration
+            let crossings = floorPlan.wallCrossings(from: emitterPos, to: receiverPosition).count
+
+            states.append(
+                RFLinkState(
+                    emitterID: anchor.id,
+                    emitterName: anchor.name,
+                    emitterPosition: emitterPos,
+                    receiverPosition: receiverPosition,
+                    rawRSSI: latest.rssi,
+                    baselineRSSI: buf.baselineMean,
+                    attenuationDB: attenuation,
+                    rollingVariance: variance,
+                    motionZScore: motionZ,
+                    packetRateHz: rate,
+                    wallCrossings: crossings,
+                    recentRSSIHistory: buf.samples.suffix(48).map(\.rssi)
+                )
+            )
+        }
+
+        return states.sorted { $0.motionZScore > $1.motionZScore }
+    }
+}
