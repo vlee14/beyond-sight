@@ -241,7 +241,7 @@ function updateInspectorUI() {
   hudPeak.textContent = `Peak ${peak.toFixed(2)}`;
   anchorCountMeta.textContent = `${links.length}`;
 
-  statusDot.className = "pulse-dot" + (tw ? " wall" : peak >= 0.45 ? " motion" : "");
+  statusDot.className = "brand-icon" + (tw ? " wall" : peak >= 0.45 ? " motion" : "");
 
   if (!selectedEmitterID || !links.some((l) => l.emitterID === selectedEmitterID)) {
     selectedEmitterID = links[0]?.emitterID || null;

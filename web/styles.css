@@ -50,15 +50,23 @@ html, body {
   color: var(--muted);
 }
 
-.pulse-dot {
-  width: 10px;
-  height: 10px;
-  border-radius: 50%;
-  background: var(--mint);
-  box-shadow: 0 0 10px var(--mint);
+.brand-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  object-fit: cover;
+  border: 1.5px solid rgba(52, 211, 153, 0.55);
+  box-shadow: 0 0 10px rgba(34, 211, 238, 0.35);
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
 }
-.pulse-dot.motion { background: var(--amber); box-shadow: 0 0 12px var(--amber); }
-.pulse-dot.wall { background: var(--red); box-shadow: 0 0 14px var(--red); }
+.brand-icon.motion {
+  border-color: var(--amber);
+  box-shadow: 0 0 12px rgba(251, 146, 60, 0.75);
+}
+.brand-icon.wall {
+  border-color: var(--red);
+  box-shadow: 0 0 14px rgba(248, 113, 113, 0.85);
+}
 
 .mode-switch {
   display: flex;
