@@ -218,6 +218,41 @@ public enum RTIMode: String, Codable, Hashable, Sendable, CaseIterable {
     case attenuation = "Attenuation RTI (Shadow)"
 }
 
+/// Coarse target spatial footprint & motion classification inferred purely from scalar RF RTI fields.
+public struct TargetEstimate: Codable, Hashable, Sendable {
+    public var center: Point2D
+    public var semiMajorMeters: Double
+    public var semiMinorMeters: Double
+    public var orientationRadians: Double
+    public var footprintAreaM2: Double
+    public var estimatedHeightMeters: Double
+    public var speedMps: Double
+    public var headingRadians: Double
+    public var classification: String
+
+    public init(
+        center: Point2D,
+        semiMajorMeters: Double,
+        semiMinorMeters: Double,
+        orientationRadians: Double,
+        footprintAreaM2: Double,
+        estimatedHeightMeters: Double,
+        speedMps: Double,
+        headingRadians: Double,
+        classification: String
+    ) {
+        self.center = center
+        self.semiMajorMeters = semiMajorMeters
+        self.semiMinorMeters = semiMinorMeters
+        self.orientationRadians = orientationRadians
+        self.footprintAreaM2 = footprintAreaM2
+        self.estimatedHeightMeters = estimatedHeightMeters
+        self.speedMps = speedMps
+        self.headingRadians = headingRadians
+        self.classification = classification
+    }
+}
+
 /// Reconstructed 2D Radio Tomographic Imaging frame.
 public struct RTIFrame: Codable, Hashable, Sendable {
     public var timestamp: TimeInterval
@@ -230,6 +265,7 @@ public struct RTIFrame: Codable, Hashable, Sendable {
     public var mode: RTIMode
     public var confidence: Double
     public var motionTrail: [Point2D]
+    public var target: TargetEstimate?
 
     public init(
         timestamp: TimeInterval,
@@ -241,7 +277,8 @@ public struct RTIFrame: Codable, Hashable, Sendable {
         activeLinkCount: Int,
         mode: RTIMode,
         confidence: Double = 0.0,
-        motionTrail: [Point2D] = []
+        motionTrail: [Point2D] = [],
+        target: TargetEstimate? = nil
     ) {
         self.timestamp = timestamp
         self.grid = grid
@@ -253,6 +290,7 @@ public struct RTIFrame: Codable, Hashable, Sendable {
         self.mode = mode
         self.confidence = confidence
         self.motionTrail = motionTrail
+        self.target = target
     }
 }
 

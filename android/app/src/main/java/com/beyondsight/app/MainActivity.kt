@@ -21,8 +21,10 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -119,6 +121,7 @@ fun BeyondSightAndroidScreen(viewModel: BeyondSightViewModel) {
             if (selectedTab == 0) {
                 RadarCanvasCard(
                     links = state.activeLinks,
+                    target = state.target,
                     isArmed = state.imuStationary,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -192,10 +195,13 @@ private fun StatusHeader(state: RadarUiState) {
     }
     val headline = when {
         !state.imuStationary -> if (state.stillProgress > 0.05f) "Stabilizing…" else "Set Phone Still"
-        state.throughWallDetected -> "Through-Wall Motion"
-        state.maxIntensity >= 0.32 -> "Motion Detected"
+        state.throughWallDetected -> "Through-Wall • ${state.target?.classification ?: "Motion"}"
+        state.maxIntensity >= 0.32 -> state.target?.classification ?: "Motion Detected"
         else -> "Room Quiet"
     }
+    val subline = state.target?.takeIf { state.imuStationary }?.let { t ->
+        "${String.format(Locale.US, "%.1f×%.1fm", t.semiMajorMeters * 2, t.semiMinorMeters * 2)} • ${state.activeLinks.size} anchors"
+    } ?: "${state.activeLinks.size} Wi-Fi/BLE anchors • ${state.coreVersion}"
 
     Surface(color = Color(0xFF0E1624), shape = RoundedCornerShape(14.dp)) {
         Row(
@@ -209,7 +215,7 @@ private fun StatusHeader(state: RadarUiState) {
                 Box(modifier = Modifier.size(10.dp).background(accent, CircleShape))
                 Column {
                     Text(headline, color = accent, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                    Text("${state.activeLinks.size} Wi-Fi/BLE anchors • ${state.coreVersion}", color = Color(0xFF94A3B8), fontSize = 11.sp)
+                    Text(subline, color = Color(0xFF94A3B8), fontSize = 11.sp)
                 }
             }
             Text("${state.packetCount} pkts", color = Color(0xFF94A3B8), fontFamily = FontFamily.Monospace, fontSize = 11.sp)
@@ -218,7 +224,12 @@ private fun StatusHeader(state: RadarUiState) {
 }
 
 @Composable
-private fun RadarCanvasCard(links: List<AnchorSummary>, isArmed: Boolean, modifier: Modifier = Modifier) {
+private fun RadarCanvasCard(
+    links: List<AnchorSummary>,
+    target: TargetSummary?,
+    isArmed: Boolean,
+    modifier: Modifier = Modifier
+) {
     Surface(
         modifier = modifier,
         color = Color(0xFF0A1220),
@@ -254,6 +265,29 @@ private fun RadarCanvasCard(links: List<AnchorSummary>, isArmed: Boolean, modifi
                     drawCircle(lineColor.copy(alpha = 0.25f), radius = 34f, center = Offset((cx + px) * 0.5f, (cy + py) * 0.5f))
                 }
                 drawCircle(Color(0xFF34D399), radius = 9f, center = Offset(px, py))
+            }
+
+            // Oriented 2D Target Footprint Ellipse
+            if (isArmed && target != null) {
+                val tx = cx + (target.x.toFloat() * scale)
+                val ty = cy - (target.y.toFloat() * scale)
+                val rx = maxOf(14f, target.semiMajorMeters.toFloat() * scale)
+                val ry = maxOf(10f, target.semiMinorMeters.toFloat() * scale)
+                val deg = -Math.toDegrees(target.orientationRadians).toFloat()
+                val tColor = if (target.classification == "Small / Gesture") Color(0xFFFACC15) else Color(0xFFF87171)
+                rotate(degrees = deg, pivot = Offset(tx, ty)) {
+                    drawOval(
+                        color = tColor.copy(alpha = 0.22f),
+                        topLeft = Offset(tx - rx, ty - ry),
+                        size = Size(rx * 2f, ry * 2f)
+                    )
+                    drawOval(
+                        color = tColor,
+                        topLeft = Offset(tx - rx, ty - ry),
+                        size = Size(rx * 2f, ry * 2f),
+                        style = RingStroke
+                    )
+                }
             }
 
             // Phone center beacon

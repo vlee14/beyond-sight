@@ -271,6 +271,7 @@ impl CoreState {
                 mode: mode.to_string(),
                 confidence: 0.0,
                 motion_trail: Vec::new(),
+                target: None,
             }
         };
 

@@ -198,17 +198,19 @@ struct MotionRadarView: View {
             }
 
             VStack(alignment: .leading, spacing: 1) {
+                let target = appState.rtiFrame?.target
                 Text(
                     !isStill
                         ? (appState.motionGate.stillProgress > 0.05 ? "Stabilizing…" : "Set Phone Still")
-                        : (throughWall ? "Through-Wall" : (hasMotion ? "Motion" : "Room Quiet"))
+                        : (throughWall ? "Through-Wall" : (hasMotion ? (target?.classification ?? "Motion") : "Room Quiet"))
                 )
                 .font(.caption.weight(.bold))
                 .foregroundStyle(accent)
 
                 Text(
                     hasMotion
-                        ? "\(Int(confidence * 100))% conf • \(appState.activeLinks.count) links"
+                        ? (target.map { String(format: "%.1f×%.1fm • %d%%", $0.semiMajorMeters * 2, $0.semiMinorMeters * 2, Int(confidence * 100)) }
+                            ?? "\(Int(confidence * 100))% conf • \(appState.activeLinks.count) links")
                         : "\(appState.activeLinks.count) anchors"
                 )
                 .font(.system(size: 10, design: .monospaced))

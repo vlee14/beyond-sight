@@ -1,10 +1,11 @@
-use crate::types::{Point2D, RFLinkState, RTIFrame, VoxelGrid};
+use crate::types::{Point2D, RFLinkState, RTIFrame, TargetEstimate, VoxelGrid};
 
-/// Radio Tomographic Imaging (RTI) & Variance-Based RTI solver with 4-stage post-processing:
-///  1. Link-rate confidence weighting
+/// Radio Tomographic Imaging (RTI) & Variance-Based RTI solver with 5-stage post-processing:
+///  1. Link-rate confidence + noise-floor Z-gate weighting
 ///  2. Woodbury dual Cholesky inverse: Pi = C_x W^T (W C_x W^T + alpha * I_N)^-1
-///  3. 3x3 Gaussian spatial smoothing + asymmetric temporal persistence (fast attack, smooth decay)
+///  3. 3x3 Gaussian spatial smoothing + dt-invariant asymmetric temporal persistence
 ///  4. Sub-voxel centroid extraction + 2D Alpha-Beta Kalman target smoother + hysteresis confirmation
+///  5. Spatial covariance footprint ellipse & coarse motion/scale classification
 pub struct RTISolver {
     pub excess_path_length_meters: f64,
     pub correlation_distance_meters: f64,
@@ -20,6 +21,10 @@ pub struct RTISolver {
     last_solve_ts: Option<f64>,
     consecutive_hits: u32,
     motion_trail: Vec<Point2D>,
+    smoothed_major: f64,
+    smoothed_minor: f64,
+    smoothed_orient: f64,
+    has_footprint: bool,
 }
 
 impl Default for RTISolver {
@@ -39,6 +44,10 @@ impl Default for RTISolver {
             last_solve_ts: None,
             consecutive_hits: 0,
             motion_trail: Vec::new(),
+            smoothed_major: 0.42,
+            smoothed_minor: 0.28,
+            smoothed_orient: 0.0,
+            has_footprint: false,
         }
     }
 }
@@ -52,6 +61,7 @@ impl RTISolver {
         self.last_solve_ts = None;
         self.consecutive_hits = 0;
         self.motion_trail.clear();
+        self.has_footprint = false;
     }
 
     pub fn invalidate(&mut self) {
@@ -83,6 +93,7 @@ impl RTISolver {
                 mode: mode.to_string(),
                 confidence: 0.0,
                 motion_trail: Vec::new(),
+                target: None,
             };
         }
 
@@ -256,6 +267,14 @@ impl RTISolver {
                     && (l.attenuation_db >= 3.0 || l.rolling_variance >= 6.0)
             });
 
+        // 5. Coarse spatial footprint (2D covariance ellipse) & scale/motion classification
+        let target = confirmed_peak.map(|peak| {
+            self.estimate_target_footprint(peak, max_val, &grid, links, !is_duplicate_ts)
+        });
+        if confirmed_peak.is_none() && self.consecutive_hits == 0 {
+            self.has_footprint = false;
+        }
+
         RTIFrame {
             timestamp,
             grid,
@@ -267,6 +286,124 @@ impl RTISolver {
             mode: mode.to_string(),
             confidence,
             motion_trail: self.motion_trail.clone(),
+            target,
+        }
+    }
+
+    fn estimate_target_footprint(
+        &mut self,
+        center: Point2D,
+        max_val: f64,
+        grid: &VoxelGrid,
+        links: &[RFLinkState],
+        advance_smoothing: bool,
+    ) -> TargetEstimate {
+        let thresh = (max_val * 0.42).max(self.detection_threshold * 0.6);
+        let mut sum_w = 0.0;
+        let mut cxx = 0.0;
+        let mut cxy = 0.0;
+        let mut cyy = 0.0;
+
+        for (idx, &v) in self.temporal_field.iter().enumerate() {
+            if v < thresh {
+                continue;
+            }
+            let pt = grid.centers[idx];
+            let dx = pt.x - center.x;
+            let dy = pt.y - center.y;
+            if dx * dx + dy * dy > 3.24 {
+                // Limit footprint integration to 1.8m radius around primary target
+                continue;
+            }
+            let w = v * v;
+            sum_w += w;
+            cxx += w * dx * dx;
+            cxy += w * dx * dy;
+            cyy += w * dy * dy;
+        }
+
+        let (raw_major, raw_minor, raw_orient) = if sum_w > 1e-9 {
+            let sxx = cxx / sum_w;
+            let sxy = cxy / sum_w;
+            let syy = cyy / sum_w;
+            let tr = sxx + syy;
+            let disc = ((sxx - syy).powi(2) + 4.0 * sxy * sxy).sqrt();
+            let lam1 = (0.5 * (tr + disc)).max(0.0);
+            let lam2 = (0.5 * (tr - disc)).max(0.0);
+            let major = (1.5 * lam1.sqrt()).clamp(0.18, 1.35);
+            let minor = (1.5 * lam2.sqrt()).clamp(0.15, major);
+            let orient = 0.5 * (2.0 * sxy).atan2(sxx - syy);
+            (major, minor, orient)
+        } else {
+            let base = (grid.cell_size * 0.85).clamp(0.22, 0.45);
+            (base, base * 0.78, 0.0)
+        };
+
+        if !self.has_footprint {
+            self.smoothed_major = raw_major;
+            self.smoothed_minor = raw_minor;
+            self.smoothed_orient = raw_orient;
+            self.has_footprint = true;
+        } else if advance_smoothing {
+            self.smoothed_major += 0.35 * (raw_major - self.smoothed_major);
+            self.smoothed_minor += 0.35 * (raw_minor - self.smoothed_minor);
+            // Shortest angular interpolation modulo pi (ellipses are 180-deg symmetric)
+            let mut d_ang = raw_orient - self.smoothed_orient;
+            while d_ang > std::f64::consts::FRAC_PI_2 {
+                d_ang -= std::f64::consts::PI;
+            }
+            while d_ang < -std::f64::consts::FRAC_PI_2 {
+                d_ang += std::f64::consts::PI;
+            }
+            self.smoothed_orient += 0.30 * d_ang;
+        }
+
+        let semi_major = self.smoothed_major;
+        let semi_minor = self.smoothed_minor.min(semi_major);
+        let area = std::f64::consts::PI * semi_major * semi_minor;
+        let speed = self.tracked_vel.x.hypot(self.tracked_vel.y);
+        let heading = self.tracked_vel.y.atan2(self.tracked_vel.x);
+
+        let mut disrupted_count = 0usize;
+        let mut peak_atten = 0.0f64;
+        for l in links {
+            if l.motion_z_score >= 1.8 {
+                disrupted_count += 1;
+                if l.attenuation_db > peak_atten {
+                    peak_atten = l.attenuation_db;
+                }
+            }
+        }
+
+        let trail_span = if self.motion_trail.len() >= 2 {
+            self.motion_trail
+                .first()
+                .zip(self.motion_trail.last())
+                .map_or(0.0, |(a, b)| a.distance(*b))
+        } else {
+            0.0
+        };
+
+        let (classification, est_height) = if disrupted_count >= 4 && area >= 1.45 {
+            ("Broad / Multi-Target".to_string(), 1.72)
+        } else if disrupted_count <= 1 && peak_atten < 4.0 && area < 0.45 && speed < 0.35 && trail_span < 0.4 {
+            ("Small / Gesture".to_string(), 0.85)
+        } else if speed >= 0.25 || trail_span >= 0.45 {
+            ("Person (Moving)".to_string(), 1.70)
+        } else {
+            ("Person (Stationary)".to_string(), 1.65)
+        };
+
+        TargetEstimate {
+            center,
+            semi_major_meters: semi_major,
+            semi_minor_meters: semi_minor,
+            orientation_radians: self.smoothed_orient,
+            footprint_area_m2: area,
+            estimated_height_meters: est_height,
+            speed_mps: speed,
+            heading_radians: heading,
+            classification,
         }
     }
 

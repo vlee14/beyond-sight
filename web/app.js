@@ -383,7 +383,10 @@ function updateInspectorUI() {
   statusDot.className = "brand-icon" + cls;
   if (motionStateChip) {
     motionStateChip.className = "state-chip" + cls;
-    motionStateChip.textContent = tw ? "THROUGH-WALL" : hasMotion ? "MOTION" : "QUIET";
+    const targetCls = frame?.target?.classification;
+    motionStateChip.textContent = tw
+      ? (targetCls ? `THROUGH-WALL • ${targetCls.toUpperCase()}` : "THROUGH-WALL")
+      : (hasMotion ? (targetCls ? targetCls.toUpperCase() : "MOTION") : "QUIET");
   }
 
   if (!selectedEmitterID || !links.some((l) => l.emitterID === selectedEmitterID)) {

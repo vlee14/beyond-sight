@@ -164,7 +164,14 @@ struct FloorPlanCanvasView: View {
                         if showHeatmap, let frame = rtiFrame {
                             drawMotionTrail(context: &context, trail: frame.motionTrail, vp: vp)
                             if let peak = frame.peakPosition {
-                                drawPeakReticle(context: &context, peak: peak, confidence: frame.confidence, vp: vp, phase: phase)
+                                drawPeakReticle(
+                                    context: &context,
+                                    peak: peak,
+                                    target: frame.target,
+                                    confidence: frame.confidence,
+                                    vp: vp,
+                                    phase: phase
+                                )
                             }
                         }
                         drawReceiver(context: &context, vp: vp)
@@ -415,21 +422,52 @@ struct FloorPlanCanvasView: View {
         }
     }
 
-    private func drawPeakReticle(context: inout GraphicsContext, peak: Point2D, confidence: Double, vp: ViewportTransform, phase: Double) {
+    private func drawPeakReticle(
+        context: inout GraphicsContext,
+        peak: Point2D,
+        target: TargetEstimate?,
+        confidence: Double,
+        vp: ViewportTransform,
+        phase: Double
+    ) {
         let p = vp.toScreen(peak)
-        let r = CGFloat(13.0 + 5.0 * sin(phase * 2.0 * Double.pi))
-        let haloRect = CGRect(x: p.x - r * 1.9, y: p.y - r * 1.9, width: r * 3.8, height: r * 3.8)
-        context.fill(Path(ellipseIn: haloRect), with: .color(.red.opacity(0.18)))
+        let isSmall = target?.classification == "Small / Gesture"
+        let accent: Color = isSmall ? .yellow : .red
+        let alignAngle = atan2(vp.sinA, vp.cosA)
 
-        let ring = Path(ellipseIn: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2))
-        context.stroke(ring, with: .color(.red.opacity(0.92)), lineWidth: 2.2)
+        let rxPx = CGFloat(max(12.0, (target?.semiMajorMeters ?? 0.35) * vp.scale))
+        let ryPx = CGFloat(max(10.0, (target?.semiMinorMeters ?? 0.26) * vp.scale))
+        let pulse = CGFloat(1.0 + 0.08 * sin(phase * 2.0 * Double.pi))
+
+        // Oriented 2D spatial covariance footprint ellipse
+        var rotated = context
+        rotated.translateBy(x: p.x, y: p.y)
+        rotated.rotate(by: .radians(-((target?.orientationRadians ?? 0.0) + alignAngle)))
+        let footprintRect = CGRect(x: -rxPx * pulse, y: -ryPx * pulse, width: rxPx * 2 * pulse, height: ryPx * 2 * pulse)
+        let footprintPath = Path(ellipseIn: footprintRect)
+        rotated.fill(footprintPath, with: .color(accent.opacity(0.20)))
+        rotated.stroke(footprintPath, with: .color(accent.opacity(0.92)), lineWidth: 2.2)
+
+        // Velocity heading vector when translating
+        if let target, target.speedMps >= 0.25 {
+            let step = min(0.85, target.speedMps * 0.7)
+            let tip = vp.toScreen(Point2D(
+                x: peak.x + cos(target.headingRadians) * step,
+                y: peak.y + sin(target.headingRadians) * step
+            ))
+            var arrow = Path()
+            arrow.move(to: p)
+            arrow.addLine(to: tip)
+            context.stroke(arrow, with: .color(.orange), style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
+        }
 
         let dist = receiverPosition.distance(to: peak)
-        let pct = Int((confidence * 100.0).rounded())
-        let tag = Text(String(format: "MOTION %.1fm • %d%%", dist, pct))
+        let clsText = (target?.classification ?? "MOTION").uppercased()
+        let sizeText = target.map { String(format: " • %.1f×%.1fm", $0.semiMajorMeters * 2, $0.semiMinorMeters * 2) } ?? ""
+        let tag = Text(String(format: "%@ %.1fm%@", clsText, dist, sizeText))
             .font(.system(size: 9, weight: .bold, design: .monospaced))
-            .foregroundColor(.orange)
-        context.draw(tag, at: CGPoint(x: p.x, y: p.y - r - 10))
+            .foregroundColor(isSmall ? .yellow : .orange)
+        context.draw(tag, at: CGPoint(x: p.x, y: p.y - max(rxPx, ryPx) - 10))
     }
 
     private func drawReceiver(context: inout GraphicsContext, vp: ViewportTransform) {

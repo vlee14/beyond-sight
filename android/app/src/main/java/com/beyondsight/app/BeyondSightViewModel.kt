@@ -34,6 +34,15 @@ data class AnchorSummary(
     val isThroughWall: Boolean
 )
 
+data class TargetSummary(
+    val x: Double,
+    val y: Double,
+    val semiMajorMeters: Double,
+    val semiMinorMeters: Double,
+    val orientationRadians: Double,
+    val classification: String
+)
+
 data class RadarUiState(
     val coreVersion: String = "",
     val serverUrl: String = "Starting…",
@@ -43,6 +52,7 @@ data class RadarUiState(
     val maxIntensity: Double = 0.0,
     val throughWallDetected: Boolean = false,
     val activeLinks: List<AnchorSummary> = emptyList(),
+    val target: TargetSummary? = null,
     val packetCount: Int = 0
 )
 
@@ -243,6 +253,20 @@ class BeyondSightViewModel(application: Application) : AndroidViewModel(applicat
                     )
                 )
             }
+            val targetObj = rti.optJSONObject("target")
+            val parsedTarget = targetObj?.let { t ->
+                val c = t.optJSONObject("center")
+                if (c != null) {
+                    TargetSummary(
+                        x = c.optDouble("x", 0.0),
+                        y = c.optDouble("y", 0.0),
+                        semiMajorMeters = t.optDouble("semiMajorMeters", 0.35),
+                        semiMinorMeters = t.optDouble("semiMinorMeters", 0.25),
+                        orientationRadians = t.optDouble("orientationRadians", 0.0),
+                        classification = t.optString("classification", "Motion")
+                    )
+                } else null
+            }
             _uiState.update {
                 it.copy(
                     imuStationary = still,
@@ -251,6 +275,7 @@ class BeyondSightViewModel(application: Application) : AndroidViewModel(applicat
                     maxIntensity = rti.getDouble("maxIntensity"),
                     throughWallDetected = rti.getBoolean("throughWallDetected"),
                     activeLinks = parsedLinks,
+                    target = parsedTarget,
                     packetCount = packetCounter.get()
                 )
             }

@@ -45,6 +45,10 @@ public final class RTISolver {
     private var lastSolveTs: TimeInterval?
     private var consecutiveHits: Int = 0
     private var motionTrail: [Point2D] = []
+    private var smoothedMajor: Double = 0.42
+    private var smoothedMinor: Double = 0.28
+    private var smoothedOrient: Double = 0.0
+    private var hasFootprint: Bool = false
 
     public init(config: Configuration = Configuration()) {
         self.config = config
@@ -58,6 +62,7 @@ public final class RTISolver {
         lastSolveTs = nil
         consecutiveHits = 0
         motionTrail = []
+        hasFootprint = false
     }
 
     public func invalidateCache() {
@@ -234,6 +239,19 @@ public final class RTISolver {
             link.isThroughWall && link.motionZScore >= 2.5 && (link.attenuationDB >= 3.0 || link.rollingVariance >= 6.0)
         }
 
+        let target: TargetEstimate? = confirmedPeak.map { peak in
+            estimateTargetFootprint(
+                center: peak,
+                maxVal: maxVal,
+                grid: grid,
+                links: links,
+                advanceSmoothing: !isDuplicateTs
+            )
+        }
+        if confirmedPeak == nil && consecutiveHits == 0 {
+            hasFootprint = false
+        }
+
         return RTIFrame(
             timestamp: timestamp,
             grid: grid,
@@ -244,7 +262,117 @@ public final class RTISolver {
             activeLinkCount: n,
             mode: mode,
             confidence: confidence,
-            motionTrail: motionTrail
+            motionTrail: motionTrail,
+            target: target
+        )
+    }
+
+    private func estimateTargetFootprint(
+        center: Point2D,
+        maxVal: Double,
+        grid: VoxelGrid,
+        links: [RFLinkState],
+        advanceSmoothing: Bool
+    ) -> TargetEstimate {
+        let thresh = max(maxVal * 0.42, config.detectionThreshold * 0.6)
+        var sumW = 0.0
+        var cxx = 0.0
+        var cxy = 0.0
+        var cyy = 0.0
+
+        for idx in 0..<temporalField.count {
+            let v = temporalField[idx]
+            guard v >= thresh else { continue }
+            let pt = grid.center(at: idx)
+            let dx = pt.x - center.x
+            let dy = pt.y - center.y
+            guard dx * dx + dy * dy <= 3.24 else { continue }
+            let w = v * v
+            sumW += w
+            cxx += w * dx * dx
+            cxy += w * dx * dy
+            cyy += w * dy * dy
+        }
+
+        let rawMajor: Double
+        let rawMinor: Double
+        let rawOrient: Double
+        if sumW > 1e-9 {
+            let sxx = cxx / sumW
+            let sxy = cxy / sumW
+            let syy = cyy / sumW
+            let tr = sxx + syy
+            let disc = ((sxx - syy) * (sxx - syy) + 4.0 * sxy * sxy).squareRoot()
+            let lam1 = max(0.0, 0.5 * (tr + disc))
+            let lam2 = max(0.0, 0.5 * (tr - disc))
+            rawMajor = max(0.18, min(1.35, 1.5 * lam1.squareRoot()))
+            rawMinor = max(0.15, min(rawMajor, 1.5 * lam2.squareRoot()))
+            rawOrient = 0.5 * atan2(2.0 * sxy, sxx - syy)
+        } else {
+            rawMajor = max(0.22, min(0.45, grid.cellSize * 0.85))
+            rawMinor = rawMajor * 0.78
+            rawOrient = 0.0
+        }
+
+        if !hasFootprint {
+            smoothedMajor = rawMajor
+            smoothedMinor = rawMinor
+            smoothedOrient = rawOrient
+            hasFootprint = true
+        } else if advanceSmoothing {
+            smoothedMajor += 0.35 * (rawMajor - smoothedMajor)
+            smoothedMinor += 0.35 * (rawMinor - smoothedMinor)
+            var dAng = rawOrient - smoothedOrient
+            while dAng > Double.pi * 0.5 { dAng -= Double.pi }
+            while dAng < -Double.pi * 0.5 { dAng += Double.pi }
+            smoothedOrient += 0.30 * dAng
+        }
+
+        let semiMajor = smoothedMajor
+        let semiMinor = min(semiMajor, smoothedMinor)
+        let area = Double.pi * semiMajor * semiMinor
+        let speed = hypot(trackedVel.x, trackedVel.y)
+        let heading = atan2(trackedVel.y, trackedVel.x)
+
+        var disruptedCount = 0
+        var peakAtten = 0.0
+        for l in links where l.motionZScore >= 1.8 {
+            disruptedCount += 1
+            if l.attenuationDB > peakAtten { peakAtten = l.attenuationDB }
+        }
+        let trailSpan: Double
+        if let first = motionTrail.first, let last = motionTrail.last, motionTrail.count >= 2 {
+            trailSpan = first.distance(to: last)
+        } else {
+            trailSpan = 0.0
+        }
+
+        let classification: String
+        let estHeight: Double
+        if disruptedCount >= 4 && area >= 1.45 {
+            classification = "Broad / Multi-Target"
+            estHeight = 1.72
+        } else if disruptedCount <= 1 && peakAtten < 4.0 && area < 0.45 && speed < 0.35 && trailSpan < 0.4 {
+            classification = "Small / Gesture"
+            estHeight = 0.85
+        } else if speed >= 0.25 || trailSpan >= 0.45 {
+            classification = "Person (Moving)"
+            estHeight = 1.70
+        } else {
+            classification = "Person (Stationary)"
+            estHeight = 1.65
+        }
+
+        return TargetEstimate(
+            center: center,
+            semiMajorMeters: semiMajor,
+            semiMinorMeters: semiMinor,
+            orientationRadians: smoothedOrient,
+            footprintAreaM2: area,
+            estimatedHeightMeters: estHeight,
+            speedMps: speed,
+            headingRadians: heading,
+            classification: classification
         )
     }
 

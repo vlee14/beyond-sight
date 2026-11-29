@@ -424,15 +424,58 @@ export class RTISolver {
       (l) => l.isThroughWall && l.motionZScore >= 2.5 && (l.attenuationDB >= 3.0 || l.rollingVariance >= 6.0)
     );
 
+    const peakPos = maxIdx >= 0 && maxVal >= this.detectionThreshold ? grid.centers[maxIdx] : null;
+    let target = null;
+    if (peakPos) {
+      const thresh = Math.max(maxVal * 0.42, this.detectionThreshold * 0.6);
+      let sumW = 0, cxx = 0, cxy = 0, cyy = 0;
+      for (let i = 0; i < m; i++) {
+        const v = values[i];
+        if (v < thresh) continue;
+        const dx = grid.centers[i].x - peakPos.x;
+        const dy = grid.centers[i].y - peakPos.y;
+        if (dx * dx + dy * dy > 3.24) continue;
+        const w = v * v;
+        sumW += w; cxx += w * dx * dx; cxy += w * dx * dy; cyy += w * dy * dy;
+      }
+      let major = 0.35, minor = 0.25, orient = 0;
+      if (sumW > 1e-9) {
+        const sxx = cxx / sumW, sxy = cxy / sumW, syy = cyy / sumW;
+        const tr = sxx + syy;
+        const disc = Math.sqrt((sxx - syy) ** 2 + 4 * sxy * sxy);
+        major = Math.max(0.18, Math.min(1.35, 1.5 * Math.sqrt(Math.max(0, 0.5 * (tr + disc)))));
+        minor = Math.max(0.15, Math.min(major, 1.5 * Math.sqrt(Math.max(0, 0.5 * (tr - disc)))));
+        orient = 0.5 * Math.atan2(2 * sxy, sxx - syy);
+      }
+      const area = Math.PI * major * minor;
+      const disrupted = links.filter((l) => l.motionZScore >= 1.8);
+      const peakAtten = disrupted.reduce((a, l) => Math.max(a, l.attenuationDB || 0), 0);
+      const classification = disrupted.length >= 4 && area >= 1.45
+        ? "Broad / Multi-Target"
+        : (disrupted.length <= 1 && peakAtten < 4.0 && area < 0.45 ? "Small / Gesture" : "Person (Stationary)");
+      target = {
+        center: peakPos,
+        semiMajorMeters: major,
+        semiMinorMeters: minor,
+        orientationRadians: orient,
+        footprintAreaM2: area,
+        estimatedHeightMeters: classification === "Small / Gesture" ? 0.85 : 1.68,
+        speedMps: 0,
+        headingRadians: 0,
+        classification
+      };
+    }
+
     return {
       timestamp,
       grid,
       values,
       maxIntensity: maxVal,
-      peakPosition: maxIdx >= 0 && maxVal >= this.detectionThreshold ? grid.centers[maxIdx] : null,
+      peakPosition: peakPos,
       throughWallDetected,
       activeLinkCount: n,
-      mode
+      mode,
+      target
     };
   }
 

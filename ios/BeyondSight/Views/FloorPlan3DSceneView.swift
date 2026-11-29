@@ -325,10 +325,44 @@ struct FloorPlan3DSceneView: UIViewRepresentable {
                     }
                 }
 
-                // 6. Peak Human-Scale Motion Marker
+                // 6. Oriented 3D Target Footprint & Scaled Volumetric Silhouette
                 if let peak = frame.peakPosition {
-                    let pHead = toScene(peak, y: 1.7)
-                    addBeacon(at: pHead, radius: 0.13, color: .systemRed, includeStem: true)
+                    let target = frame.target
+                    let estH = Float(target?.estimatedHeightMeters ?? 1.68)
+                    let semiMaj = Float(target?.semiMajorMeters ?? 0.35)
+                    let semiMin = Float(target?.semiMinorMeters ?? 0.26)
+                    let orient = Float((target?.orientationRadians ?? 0.0) + alignAngle)
+                    let isSmall = target?.classification == "Small / Gesture"
+                    let color: UIColor = isSmall ? .systemYellow : .systemRed
+
+                    // Oriented translucent floor footprint ellipse (scaled unit cylinder)
+                    let discGeo = SCNCylinder(radius: 1.0, height: 0.03)
+                    let discMat = SCNMaterial()
+                    discMat.diffuse.contents = color.withAlphaComponent(0.32)
+                    discMat.emission.contents = color.withAlphaComponent(0.45)
+                    discMat.writesToDepthBuffer = false
+                    discGeo.materials = [discMat]
+                    let discNode = SCNNode(geometry: discGeo)
+                    discNode.position = toScene(peak, y: 0.02)
+                    discNode.scale = SCNVector3(semiMaj, 1.0, semiMin)
+                    discNode.eulerAngles.y = orient
+                    overlayRoot.addChildNode(discNode)
+
+                    // Scaled translucent silhouette shell matching estimated scale
+                    let bodyGeo = SCNCapsule(capRadius: 0.5, height: 1.0)
+                    let bodyMat = SCNMaterial()
+                    bodyMat.diffuse.contents = color.withAlphaComponent(0.18)
+                    bodyMat.emission.contents = color.withAlphaComponent(0.30)
+                    bodyMat.writesToDepthBuffer = false
+                    bodyGeo.materials = [bodyMat]
+                    let bodyNode = SCNNode(geometry: bodyGeo)
+                    bodyNode.position = toScene(peak, y: estH * 0.5)
+                    bodyNode.scale = SCNVector3(semiMaj * 0.85, estH, semiMin * 0.85)
+                    bodyNode.eulerAngles.y = orient
+                    overlayRoot.addChildNode(bodyNode)
+
+                    let pHead = toScene(peak, y: estH)
+                    addBeacon(at: pHead, radius: isSmall ? 0.09 : 0.12, color: color, includeStem: false)
                 }
             }
             for i in usedVoxels..<voxelPool.count {

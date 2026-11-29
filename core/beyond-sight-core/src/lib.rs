@@ -348,6 +348,10 @@ mod tests {
         assert!(payload.rti_frame.max_intensity > 0.32);
         assert!(payload.rti_frame.peak_position.is_some());
         assert!(!payload.rti_frame.motion_trail.is_empty());
+        let target = payload.rti_frame.target.as_ref().expect("target footprint should be estimated");
+        assert!(target.semi_major_meters >= target.semi_minor_meters);
+        assert!(target.footprint_area_m2 > 0.05);
+        assert!(!target.classification.is_empty());
 
         // Verify persistence roundtrip
         let saved = eng.export_json();

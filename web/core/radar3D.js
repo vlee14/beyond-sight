@@ -510,32 +510,102 @@ export class Radar3DRenderer {
     }
 
     if (isArmed && rtiFrame?.peakPosition) {
-      const base = project(toLocal3D(rtiFrame.peakPosition, 0));
-      const head = project(toLocal3D(rtiFrame.peakPosition, 1.72));
-      if (base && head) {
-        const pulseR = Math.max(10, (0.35 * focal) / base.depth);
-        ctx.strokeStyle = "#f87171";
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.ellipse(base.x, base.y, pulseR, pulseR * 0.45, 0, 0, Math.PI * 2);
-        ctx.stroke();
+      const target = rtiFrame.target;
+      const peakPt = target?.center || rtiFrame.peakPosition;
+      const estH = target?.estimatedHeightMeters || 1.68;
+      const major = target?.semiMajorMeters || 0.35;
+      const minor = target?.semiMinorMeters || 0.26;
+      const orient = (target?.orientationRadians || 0) + align;
+      const isSmall = target?.classification === "Small / Gesture";
+      const targetRgb = isSmall ? "250,204,21" : "248,113,113";
+      const targetHex = isSmall ? "#facc15" : "#f87171";
 
+      const localCenter = toLocal3D(peakPt, 0);
+      const base = project({ x: localCenter.x, y: localCenter.y, z: 0.02 });
+      const head = project({ x: localCenter.x, y: localCenter.y, z: estH });
+      if (base && head) {
+        const cosO = Math.cos(orient), sinO = Math.sin(orient);
+        const buildRing = (zHeight, scaleFactor) => {
+          const pts = [];
+          for (let s = 0; s < 28; s++) {
+            const th = (s / 28) * Math.PI * 2;
+            const lx = major * scaleFactor * Math.cos(th);
+            const ly = minor * scaleFactor * Math.sin(th);
+            const wx = localCenter.x + lx * cosO - ly * sinO;
+            const wy = localCenter.y + lx * sinO + ly * cosO;
+            const p = project({ x: wx, y: wy, z: zHeight });
+            if (p) pts.push(p);
+          }
+          return pts;
+        };
+
+        // Oriented 3D floor footprint ellipse + mid-height & top silhouette contours
+        const floorRing = buildRing(0.03, 1.0);
+        const midRing = buildRing(estH * 0.55, isSmall ? 0.75 : 0.72);
+        const topRing = buildRing(estH * 0.92, isSmall ? 0.35 : 0.42);
+
+        if (floorRing.length >= 6) {
+          ctx.beginPath();
+          ctx.moveTo(floorRing[0].x, floorRing[0].y);
+          for (let i = 1; i < floorRing.length; i++) ctx.lineTo(floorRing[i].x, floorRing[i].y);
+          ctx.closePath();
+          ctx.fillStyle = `rgba(${targetRgb}, 0.16)`;
+          ctx.fill();
+          ctx.strokeStyle = targetHex;
+          ctx.lineWidth = 2;
+          ctx.stroke();
+        }
+        if (midRing.length >= 6) {
+          ctx.beginPath();
+          ctx.moveTo(midRing[0].x, midRing[0].y);
+          for (let i = 1; i < midRing.length; i++) ctx.lineTo(midRing[i].x, midRing[i].y);
+          ctx.closePath();
+          ctx.fillStyle = `rgba(${targetRgb}, 0.12)`;
+          ctx.fill();
+          ctx.strokeStyle = `rgba(${targetRgb}, 0.55)`;
+          ctx.lineWidth = 1.2;
+          ctx.stroke();
+        }
+        if (topRing.length >= 6) {
+          ctx.beginPath();
+          ctx.moveTo(topRing[0].x, topRing[0].y);
+          for (let i = 1; i < topRing.length; i++) ctx.lineTo(topRing[i].x, topRing[i].y);
+          ctx.closePath();
+          ctx.strokeStyle = `rgba(${targetRgb}, 0.42)`;
+          ctx.lineWidth = 1;
+          ctx.stroke();
+        }
+        // Subtle vertical silhouette ribs connecting floor -> mid -> top
+        if (floorRing.length === midRing.length && floorRing.length >= 8) {
+          ctx.strokeStyle = `rgba(${targetRgb}, 0.28)`;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          for (let i = 0; i < floorRing.length; i += 7) {
+            ctx.moveTo(floorRing[i].x, floorRing[i].y);
+            ctx.lineTo(midRing[i].x, midRing[i].y);
+            if (topRing[i]) ctx.lineTo(topRing[i].x, topRing[i].y);
+          }
+          ctx.stroke();
+        }
+
+        // Center axis + head marker
         ctx.beginPath();
         ctx.moveTo(base.x, base.y);
         ctx.lineTo(head.x, head.y);
-        ctx.strokeStyle = "rgba(248, 113, 113, 0.88)";
-        ctx.lineWidth = 2.4;
+        ctx.strokeStyle = `rgba(${targetRgb}, 0.72)`;
+        ctx.lineWidth = 2;
         ctx.stroke();
 
-        ctx.fillStyle = "#f87171";
-        ctx.beginPath(); ctx.arc(head.x, head.y, 6.5, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = targetHex;
+        ctx.beginPath(); ctx.arc(head.x, head.y, isSmall ? 5 : 6.5, 0, Math.PI * 2); ctx.fill();
 
-        const d = dist2D(receiverPosition, rtiFrame.peakPosition);
-        const confPct = Math.round((rtiFrame.confidence || 0) * 100);
+        const d = dist2D(receiverPosition, peakPt);
+        const clsLabel = (target?.classification || "MOTION").toUpperCase();
+        const sizeLabel = `${(major * 2).toFixed(1)}×${(minor * 2).toFixed(1)}m`;
         ctx.font = "700 10px ui-monospace, monospace";
-        ctx.fillStyle = "#fb923c";
+        ctx.fillStyle = isSmall ? "#facc15" : "#fb923c";
         ctx.textAlign = "center";
-        ctx.fillText(`MOTION ${d.toFixed(1)}m${confPct > 0 ? ` • ${confPct}%` : ""}`, head.x, head.y - 12);
+        ctx.fillText(`${clsLabel} • ${d.toFixed(1)}m (${sizeLabel})`, head.x, head.y - 12);
       }
     }
 

@@ -211,6 +211,22 @@ pub struct RFLinkState {
     pub recent_rssi_history: Vec<f64>,
 }
 
+/// Coarse target footprint & motion classification inferred purely from scalar RF RTI fields
+/// (no specialized CSI/mmWave hardware required).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetEstimate {
+    pub center: Point2D,
+    pub semi_major_meters: f64,
+    pub semi_minor_meters: f64,
+    pub orientation_radians: f64,
+    pub footprint_area_m2: f64,
+    pub estimated_height_meters: f64,
+    pub speed_mps: f64,
+    pub heading_radians: f64,
+    pub classification: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RTIFrame {
@@ -226,6 +242,8 @@ pub struct RTIFrame {
     pub confidence: f64,
     #[serde(default)]
     pub motion_trail: Vec<Point2D>,
+    #[serde(default)]
+    pub target: Option<TargetEstimate>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -397,28 +397,51 @@ export class RadarCanvasRenderer {
     }
 
     if (isArmed && rtiFrame?.peakPosition) {
-      const pk = toScreen(rtiFrame.peakPosition);
-      const r = 13 + 4 * Math.sin(phase * Math.PI * 2);
-      const halo = ctx.createRadialGradient(pk.x, pk.y, 2, pk.x, pk.y, r * 2.1);
-      halo.addColorStop(0, "rgba(248,113,113,0.45)");
-      halo.addColorStop(1, "rgba(248,113,113,0)");
-      ctx.fillStyle = halo;
-      ctx.beginPath();
-      ctx.arc(pk.x, pk.y, r * 2.1, 0, Math.PI * 2);
-      ctx.fill();
+      const target = rtiFrame.target;
+      const peakPt = target?.center || rtiFrame.peakPosition;
+      const pk = toScreen(peakPt);
+      const isSmall = target?.classification === "Small / Gesture";
+      const accentHex = isSmall ? "#facc15" : "#f87171";
+      const accentRgb = isSmall ? "250,204,21" : "248,113,113";
 
-      ctx.strokeStyle = "#f87171";
+      const rxPx = Math.max(12, (target?.semiMajorMeters || 0.35) * scale);
+      const ryPx = Math.max(10, (target?.semiMinorMeters || 0.25) * scale);
+      const rotAng = -((target?.orientationRadians || 0) + angle);
+
+      // Oriented 2D spatial covariance footprint ellipse
+      ctx.save();
+      ctx.translate(pk.x, pk.y);
+      ctx.rotate(rotAng);
+      ctx.fillStyle = `rgba(${accentRgb}, 0.20)`;
+      ctx.strokeStyle = accentHex;
       ctx.lineWidth = 2.2;
       ctx.beginPath();
-      ctx.arc(pk.x, pk.y, r, 0, Math.PI * 2);
+      ctx.ellipse(0, 0, rxPx, ryPx, 0, 0, Math.PI * 2);
+      ctx.fill();
       ctx.stroke();
+      ctx.restore();
 
-      const d = dist2D(receiverPosition, rtiFrame.peakPosition);
-      const confPct = Math.round((rtiFrame.confidence || 0) * 100);
+      // Velocity heading vector when clearly moving
+      if (target && target.speedMps >= 0.25) {
+        const arrowEnd = toScreen({
+          x: peakPt.x + Math.cos(target.headingRadians) * Math.min(0.9, target.speedMps * 0.7),
+          y: peakPt.y + Math.sin(target.headingRadians) * Math.min(0.9, target.speedMps * 0.7)
+        });
+        ctx.strokeStyle = "#fb923c";
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.moveTo(pk.x, pk.y);
+        ctx.lineTo(arrowEnd.x, arrowEnd.y);
+        ctx.stroke();
+      }
+
+      const d = dist2D(receiverPosition, peakPt);
+      const clsLabel = (target?.classification || "MOTION").toUpperCase();
+      const sizeStr = target ? ` • ${(target.semiMajorMeters * 2).toFixed(1)}×${(target.semiMinorMeters * 2).toFixed(1)}m` : "";
       ctx.font = "700 10px ui-monospace, monospace";
-      ctx.fillStyle = "#fb923c";
+      ctx.fillStyle = isSmall ? "#facc15" : "#fb923c";
       ctx.textAlign = "center";
-      ctx.fillText(`MOTION ${d.toFixed(1)}m${confPct > 0 ? ` • ${confPct}%` : ""}`, pk.x, pk.y - r - 6);
+      ctx.fillText(`${clsLabel} ${d.toFixed(1)}m${sizeStr}`, pk.x, pk.y - Math.max(rxPx, ryPx) - 8);
     }
 
     // 9. iPhone Receiver Dot
