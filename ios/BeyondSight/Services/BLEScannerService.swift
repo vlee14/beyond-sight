@@ -78,6 +78,9 @@ final class BLEScannerService: NSObject, ObservableObject {
             case 0x0075:
                 vendor = "Samsung"
                 kind = .smartTV
+            case 0x00C4:
+                vendor = "LG"
+                kind = .smartTV
             case 0x00E0:
                 vendor = "Google"
                 kind = .smartSpeaker
@@ -93,6 +96,12 @@ final class BLEScannerService: NSObject, ObservableObject {
             case 0x0310, 0x014B:
                 vendor = "Philips Hue"
                 kind = .smartLight
+            case 0x03C1:
+                vendor = "Ember"
+                kind = .iotPlug
+            case 0x06D0:
+                vendor = "Levoit"
+                kind = .iotPlug
             case 0x02E5:
                 vendor = "Espressif"
                 kind = .iotPlug
@@ -109,7 +118,7 @@ final class BLEScannerService: NSObject, ObservableObject {
                 vendor = "Sony"
                 kind = .smartTV
             case 0x00D2:
-                vendor = "Smart Bulb / IoT"
+                vendor = "Smart Bulb"
                 kind = .smartLight
             default:
                 vendor = String(format: "BLE 0x%04X", companyID)
@@ -128,23 +137,30 @@ final class BLEScannerService: NSObject, ObservableObject {
             if vendor == "Unknown" { vendor = "SmartThings" }
         }
 
-        // Refine using advertised name hints.
+        // Refine using advertised name hints (overrides misclassified vendor IDs).
         if let clean = localName?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty {
             let lower = clean.lowercased()
-            if lower.contains("hue") || lower.contains("lamp") || lower.contains("bulb") || lower.contains("lifx") || lower.contains("light") || lower.contains("govee") {
-                kind = .smartLight
-            } else if lower.contains("tv") || lower.contains("bravia") || lower.contains("lg webos") || lower.contains("roku") || lower.contains("firetv") {
-                kind = .smartTV
-            } else if lower.contains("sonos") || lower.contains("homepod") || lower.contains("echo") || lower.contains("nest") || lower.contains("speaker") || lower.contains("bose") {
+            if lower.contains("bose") {
+                vendor = "Bose"
                 kind = .smartSpeaker
-            } else if lower.contains("plug") || lower.contains("switch") || lower.contains("matter") || lower.contains("esp") || lower.contains("aqara") || lower.contains("hub") || lower.contains("thermostat") {
+            } else if lower.contains("ipad") || lower.contains("iphone") {
+                vendor = "Apple"
+                kind = .appleDevice
+            } else if lower.contains("watch") || lower.contains("airpods") || lower.contains("band") || lower.contains("fitbit") {
+                if lower.contains("apple") || lower.contains("airpods") { vendor = "Apple" }
+                kind = .wearable
+            } else if lower.contains("hue") || lower.contains("lamp") || lower.contains("bulb") || lower.contains("lifx") || lower.contains("light") || lower.contains("govee") {
+                kind = .smartLight
+            } else if lower.contains("tv") || lower.contains("oled") || lower.contains("bravia") || lower.contains("webos") || lower.contains("roku") || lower.contains("firetv") {
+                kind = .smartTV
+            } else if lower.contains("sonos") || lower.contains("homepod") || lower.contains("echo") || lower.contains("nest") || lower.contains("speaker") {
+                kind = .smartSpeaker
+            } else if lower.contains("plug") || lower.contains("switch") || lower.contains("matter") || lower.contains("esp") || lower.contains("aqara") || lower.contains("hub") || lower.contains("thermostat") || lower.contains("ember") || lower.contains("lap-") {
                 kind = .iotPlug
             } else if lower.contains("eero") || lower.contains("orbi") || lower.contains("unifi") || lower.contains("router") || lower.contains("mesh") {
                 kind = .routerBeacon
-            } else if lower.contains("macbook") || lower.contains("imac") || lower.contains("desktop") || lower.contains("laptop") {
+            } else if lower.contains("macbook") || lower.contains("imac") || lower.contains("desktop") || lower.contains("laptop") || lower.contains("computer") {
                 kind = .computer
-            } else if lower.contains("watch") || lower.contains("airpods") || lower.contains("band") || lower.contains("fitbit") {
-                kind = .wearable
             }
             return (clean, vendor, kind)
         }

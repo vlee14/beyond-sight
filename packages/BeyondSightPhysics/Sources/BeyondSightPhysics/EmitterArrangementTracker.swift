@@ -46,9 +46,9 @@ public final class EmitterArrangementTracker {
     public let activeMotionStdThresholdDB: Double
 
     public init(
-        relocationThresholdDB: Double = 6.0,
-        relocationHoldSeconds: TimeInterval = 8.0,
-        activeMotionStdThresholdDB: Double = 4.2
+        relocationThresholdDB: Double = 8.5,
+        relocationHoldSeconds: TimeInterval = 12.0,
+        activeMotionStdThresholdDB: Double = 6.5
     ) {
         self.relocationThresholdDB = relocationThresholdDB
         self.relocationHoldSeconds = relocationHoldSeconds

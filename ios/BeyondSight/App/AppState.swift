@@ -201,30 +201,37 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// Stationary anchors fed into RTI (excludes actively moving devices so carried phones don't corrupt motion heatmaps).
+    /// Stationary in-apartment anchors fed into RTI.
+    /// Filters out distant neighbors' weak beacons (< -78 dBm) unless explicitly pinned,
+    /// and prefers named devices over anonymous BLE MACs for a clean, reliable sensor mesh.
     var stationaryAnchors: [RFEmitter] {
         let now = Date()
         let fresh = emitters.values.filter { emitter in
-            emitter.isStationaryAnchor &&
-            emitter.mobility != .mobile &&
-            emitter.position != nil &&
-            now.timeIntervalSince(emitter.lastSeen) < 25.0
+            let isStrongInApartment = emitter.lastRSSI >= -78.0 && emitter.sampleCount >= 4
+            let eligible = emitter.isUserLocked || (emitter.isStationaryAnchor && isStrongInApartment)
+            return eligible &&
+                emitter.mobility != .mobile &&
+                emitter.position != nil &&
+                now.timeIntervalSince(emitter.lastSeen) < 25.0
         }
         return Array(
             fresh.sorted { lhs, rhs in
                 if lhs.isUserLocked != rhs.isUserLocked { return lhs.isUserLocked }
+                let lhsNamed = !lhs.name.hasPrefix("RF Beacon") && !lhs.name.hasPrefix("BLE 0x")
+                let rhsNamed = !rhs.name.hasPrefix("RF Beacon") && !rhs.name.hasPrefix("BLE 0x")
+                if lhsNamed != rhsNamed { return lhsNamed }
                 return lhs.lastRSSI > rhs.lastRSSI
-            }.prefix(12)
+            }.prefix(10)
         )
     }
 
-    /// All visible emitters to draw on the map (stationary anchors + any recently relocated/moving devices).
+    /// All visible emitters to draw on the map (top in-apartment anchors + recently moved strong devices).
     var visibleMapEmitters: [RFEmitter] {
         let now = Date()
         var byID: [String: RFEmitter] = [:]
         for a in stationaryAnchors { byID[a.id] = a }
         for e in emitters.values where e.position != nil && now.timeIntervalSince(e.lastSeen) < 25.0 {
-            if e.mobility != .stationary || e.isUserLocked {
+            if e.isUserLocked || (e.mobility != .stationary && e.lastRSSI >= -75.0) {
                 byID[e.id] = e
             }
         }
@@ -234,7 +241,7 @@ final class AppState: ObservableObject {
     var relocatedOrMobileEmitters: [RFEmitter] {
         let now = Date()
         return emitters.values
-            .filter { $0.mobility != .stationary && now.timeIntervalSince($0.lastSeen) < 30.0 }
+            .filter { $0.mobility != .stationary && $0.lastRSSI >= -76.0 && now.timeIntervalSince($0.lastSeen) < 30.0 }
             .sorted { $0.lastRSSI > $1.lastRSSI }
     }
 
@@ -526,7 +533,20 @@ final class AppState: ObservableObject {
 
         let bounds = effectiveBounds(anchors: visibleMapEmitters)
         let grid = VoxelGrid(bounds: bounds, cellSize: 0.35, maxVoxels: 420)
-        let frame = rtiSolver.solve(links: links, grid: grid, mode: rtiMode, timestamp: now)
+        var frame = rtiSolver.solve(links: links, grid: grid, mode: rtiMode, timestamp: now)
+        if !motionGate.isStationary {
+            // Suppress false motion heatmaps/alerts while carrying the phone around.
+            frame = RTIFrame(
+                timestamp: now,
+                grid: grid,
+                values: Array(repeating: 0.0, count: grid.count),
+                maxIntensity: 0.0,
+                peakPosition: nil,
+                throughWallDetected: false,
+                activeLinkCount: links.count,
+                mode: rtiMode
+            )
+        }
         rtiFrame = frame
 
         if now - lastRTILogTime >= 1.0 {

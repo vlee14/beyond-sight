@@ -119,7 +119,9 @@ public final class RTISolver {
         }
 
         let peakPos = (maxIdx >= 0 && maxVal >= config.detectionThreshold) ? grid.center(at: maxIdx) : nil
-        let throughWall = links.contains { $0.isThroughWall && $0.motionZScore >= 2.2 }
+        let throughWall = links.contains { link in
+            link.isThroughWall && link.motionZScore >= 2.5 && (link.attenuationDB >= 3.0 || link.rollingVariance >= 6.0)
+        }
 
         return RTIFrame(
             timestamp: timestamp,

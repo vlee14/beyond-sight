@@ -27,41 +27,100 @@ struct FloorPlanCanvasView: View {
         let offsetY: Double
         let bounds: FloorBounds
         let canvasHeight: Double
+        let pivot: Point2D
+        let cosA: Double
+        let sinA: Double
 
-        func toScreen(_ pt: Point2D) -> CGPoint {
-            let sx = (pt.x - bounds.minX) * scale + offsetX
-            let sy = canvasHeight - ((pt.y - bounds.minY) * scale + offsetY)
+        private func rotateToDisplay(_ pt: Point2D) -> Point2D {
+            let dx = pt.x - pivot.x
+            let dy = pt.y - pivot.y
+            return Point2D(
+                x: pivot.x + dx * cosA - dy * sinA,
+                y: pivot.y + dx * sinA + dy * cosA
+            )
+        }
+
+        private func rotateToWorld(_ pt: Point2D) -> Point2D {
+            let dx = pt.x - pivot.x
+            let dy = pt.y - pivot.y
+            return Point2D(
+                x: pivot.x + dx * cosA + dy * sinA,
+                y: pivot.y - dx * sinA + dy * cosA
+            )
+        }
+
+        func displayToScreen(_ r: Point2D) -> CGPoint {
+            let sx = (r.x - bounds.minX) * scale + offsetX
+            let sy = canvasHeight - ((r.y - bounds.minY) * scale + offsetY)
             return CGPoint(x: sx, y: sy)
         }
 
+        func toScreen(_ pt: Point2D) -> CGPoint {
+            displayToScreen(rotateToDisplay(pt))
+        }
+
         func toWorld(_ screen: CGPoint) -> Point2D {
-            let wx = (Double(screen.x) - offsetX) / scale + bounds.minX
-            let wy = ((canvasHeight - Double(screen.y)) - offsetY) / scale + bounds.minY
-            return Point2D(x: wx, y: wy)
+            let rx = (Double(screen.x) - offsetX) / scale + bounds.minX
+            let ry = ((canvasHeight - Double(screen.y)) - offsetY) / scale + bounds.minY
+            return rotateToWorld(Point2D(x: rx, y: ry))
         }
     }
 
-    private func computeBounds() -> FloorBounds {
-        if !floorPlan.walls.isEmpty {
-            return floorPlan.bounds(padding: 0.55)
+    /// Computes alignment angle so the longest scanned RoomPlan wall renders cleanly horizontal.
+    private func alignmentAngleRadians() -> Double {
+        guard let longest = floorPlan.walls.max(by: { $0.length < $1.length }), longest.length > 0.5 else {
+            return 0.0
         }
-        var minX = receiverPosition.x - 2.8
-        var maxX = receiverPosition.x + 2.8
-        var minY = receiverPosition.y - 2.8
-        var maxY = receiverPosition.y + 2.8
-        for e in emitters {
-            if let p = e.position {
-                minX = min(minX, p.x - 0.8)
-                maxX = max(maxX, p.x + 0.8)
-                minY = min(minY, p.y - 0.8)
-                maxY = max(maxY, p.y + 0.8)
-            }
-        }
-        return FloorBounds(minX: minX, maxX: maxX, minY: minY, maxY: maxY)
+        let dx = longest.end.x - longest.start.x
+        let dy = longest.end.y - longest.start.y
+        return -atan2(dy, dx)
     }
 
     private func makeTransform(size: CGSize) -> ViewportTransform {
-        let bounds = computeBounds()
+        let angle = alignmentAngleRadians()
+        let cosA = cos(angle)
+        let sinA = sin(angle)
+        let rawBounds = floorPlan.walls.isEmpty ? FloorBounds(minX: receiverPosition.x - 2.8, maxX: receiverPosition.x + 2.8, minY: receiverPosition.y - 2.8, maxY: receiverPosition.y + 2.8) : floorPlan.bounds(padding: 0.0)
+        let pivot = rawBounds.center
+
+        func rot(_ pt: Point2D) -> Point2D {
+            let dx = pt.x - pivot.x
+            let dy = pt.y - pivot.y
+            return Point2D(x: pivot.x + dx * cosA - dy * sinA, y: pivot.y + dx * sinA + dy * cosA)
+        }
+
+        var xs: [Double] = []
+        var ys: [Double] = []
+        if !floorPlan.walls.isEmpty {
+            for w in floorPlan.walls {
+                let a = rot(w.start); let b = rot(w.end)
+                xs.append(a.x); xs.append(b.x)
+                ys.append(a.y); ys.append(b.y)
+            }
+            for o in floorPlan.objects {
+                let c = rot(o.center)
+                xs.append(c.x); ys.append(c.y)
+            }
+        } else {
+            let r = rot(receiverPosition)
+            xs.append(r.x - 2.8); xs.append(r.x + 2.8)
+            ys.append(r.y - 2.8); ys.append(r.y + 2.8)
+            for e in emitters {
+                if let p = e.position {
+                    let rp = rot(p)
+                    xs.append(rp.x); ys.append(rp.y)
+                }
+            }
+        }
+
+        let padMeters = 0.75
+        let bounds = FloorBounds(
+            minX: (xs.min() ?? -3.0) - padMeters,
+            maxX: (xs.max() ?? 3.0) + padMeters,
+            minY: (ys.min() ?? -3.0) - padMeters,
+            maxY: (ys.max() ?? 3.0) + padMeters
+        )
+
         let pad: Double = 20.0
         let availW = max(10.0, Double(size.width) - pad * 2)
         let availH = max(10.0, Double(size.height) - pad * 2)
@@ -71,7 +130,16 @@ struct FloorPlanCanvasView: View {
         let contentH = bounds.height * scale
         let offsetX = (Double(size.width) - contentW) * 0.5 + Double(panOffset.width)
         let offsetY = (Double(size.height) - contentH) * 0.5 - Double(panOffset.height)
-        return ViewportTransform(scale: scale, offsetX: offsetX, offsetY: offsetY, bounds: bounds, canvasHeight: Double(size.height))
+        return ViewportTransform(
+            scale: scale,
+            offsetX: offsetX,
+            offsetY: offsetY,
+            bounds: bounds,
+            canvasHeight: Double(size.height),
+            pivot: pivot,
+            cosA: cosA,
+            sinA: sinA
+        )
     }
 
     var body: some View {
@@ -189,12 +257,12 @@ struct FloorPlanCanvasView: View {
 
         var gridPath = Path()
         for gx in startX...endX {
-            gridPath.move(to: vp.toScreen(Point2D(x: Double(gx), y: vp.bounds.minY)))
-            gridPath.addLine(to: vp.toScreen(Point2D(x: Double(gx), y: vp.bounds.maxY)))
+            gridPath.move(to: vp.displayToScreen(Point2D(x: Double(gx), y: vp.bounds.minY)))
+            gridPath.addLine(to: vp.displayToScreen(Point2D(x: Double(gx), y: vp.bounds.maxY)))
         }
         for gy in startY...endY {
-            gridPath.move(to: vp.toScreen(Point2D(x: vp.bounds.minX, y: Double(gy))))
-            gridPath.addLine(to: vp.toScreen(Point2D(x: vp.bounds.maxX, y: Double(gy))))
+            gridPath.move(to: vp.displayToScreen(Point2D(x: vp.bounds.minX, y: Double(gy))))
+            gridPath.addLine(to: vp.displayToScreen(Point2D(x: vp.bounds.maxX, y: Double(gy))))
         }
         context.stroke(gridPath, with: .color(.white.opacity(0.05)), lineWidth: 0.7)
     }

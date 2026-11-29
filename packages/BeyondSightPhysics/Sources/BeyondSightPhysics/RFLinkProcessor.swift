@@ -1,9 +1,11 @@
 import Foundation
 
-/// Processes raw per-emitter RF RSSI streams into calibrated baselines,
-/// attenuation shadows, short-window variance (VRTI), and normalized motion Z-scores.
+/// Processes raw per-emitter RF RSSI streams into 3-sample median-filtered baselines,
+/// attenuation shadows, short-window variance (VRTI), and normalized motion Z-scores
+/// calibrated for real 2.4 GHz BLE channel-37/38/39 hopping noise.
 public final class RFLinkProcessor {
     private struct LinkBuffer {
+        var rawTriplet: [Double] = []
         var samples: [(timestamp: TimeInterval, rssi: Double)] = []
         var baselineMean: Double
         var baselineVariance: Double
@@ -85,7 +87,8 @@ public final class RFLinkProcessor {
         }
     }
 
-    /// Ingests a new RSSI reading for an emitter when the receiver is stationary.
+    /// Ingests a new RSSI reading for an emitter; applies a 3-packet median filter to suppress
+    /// single-channel BLE 37/38/39 deep fades while preserving genuine human body shadowing.
     public func ingest(
         emitterID: String,
         rssi: Double,
@@ -95,29 +98,41 @@ public final class RFLinkProcessor {
         guard rssi > -115.0 && rssi < 0.0 else { return }
 
         if var buf = buffers[emitterID] {
-            buf.samples.append((timestamp, rssi))
+            buf.rawTriplet.append(rssi)
+            if buf.rawTriplet.count > 3 {
+                buf.rawTriplet.removeFirst(buf.rawTriplet.count - 3)
+            }
+            let filtered = Self.median(buf.rawTriplet)
+
+            buf.samples.append((timestamp, filtered))
             if buf.samples.count > maxHistoryPoints {
                 buf.samples.removeFirst(buf.samples.count - maxHistoryPoints)
             }
 
             if !buf.isBaselineLocked && phoneIsStationary {
-                let delta = rssi - buf.baselineMean
-                // Only adapt baseline quickly when perturbation is modest so a static shadow isn't immediately absorbed.
-                let effectiveAlpha = abs(delta) > 3.5 ? baselineAlpha * 0.15 : baselineAlpha
+                let delta = filtered - buf.baselineMean
+                let effectiveAlpha = abs(delta) > 4.0 ? baselineAlpha * 0.15 : baselineAlpha
                 buf.baselineMean += effectiveAlpha * delta
                 let instVar = delta * delta
-                buf.baselineVariance = (1.0 - effectiveAlpha) * buf.baselineVariance + effectiveAlpha * min(instVar, 25.0)
-                buf.baselineVariance = max(0.35, buf.baselineVariance)
+                buf.baselineVariance = (1.0 - effectiveAlpha) * buf.baselineVariance + effectiveAlpha * min(instVar, 36.0)
+                buf.baselineVariance = max(1.2, buf.baselineVariance)
             }
             buffers[emitterID] = buf
         } else {
             buffers[emitterID] = LinkBuffer(
+                rawTriplet: [rssi],
                 samples: [(timestamp, rssi)],
                 baselineMean: rssi,
-                baselineVariance: 1.5,
+                baselineVariance: 2.5,
                 isBaselineLocked: false
             )
         }
+    }
+
+    private static func median(_ values: [Double]) -> Double {
+        let sorted = values.sorted()
+        guard !sorted.isEmpty else { return -80.0 }
+        return sorted[sorted.count / 2]
     }
 
     /// Evaluates current RF link states for all positioned stationary anchors.
@@ -150,10 +165,10 @@ public final class RFLinkProcessor {
 
             // Positive attenuation means signal dropped below baseline (human body shadowing).
             let attenuation = max(0.0, buf.baselineMean - mean)
-            let noiseStd = max(0.75, buf.baselineVariance.squareRoot())
+            let noiseStd = max(1.6, buf.baselineVariance.squareRoot())
             let shadowZ = attenuation / noiseStd
             let varianceZ = variance.squareRoot() / noiseStd
-            let motionZ = max(shadowZ, varianceZ * 1.15)
+            let motionZ = max(shadowZ, varianceZ * 1.1)
 
             let duration: TimeInterval
             if let firstTs = activeWindow.first?.timestamp, activeWindow.count >= 2 {

@@ -106,10 +106,11 @@ struct MotionRadarView: View {
     }
 
     private var topStatusHUD: some View {
-        let throughWall = appState.rtiFrame?.throughWallDetected ?? false
-        let intensity = appState.rtiFrame?.maxIntensity ?? 0.0
-        let hasMotion = intensity >= 0.35
-        let accent: Color = throughWall ? .red : (hasMotion ? .orange : .mint)
+        let isStill = appState.motionGate.isStationary
+        let throughWall = isStill && (appState.rtiFrame?.throughWallDetected ?? false)
+        let intensity = isStill ? (appState.rtiFrame?.maxIntensity ?? 0.0) : 0.0
+        let hasMotion = intensity >= 0.45
+        let accent: Color = !isStill ? .cyan : (throughWall ? .red : (hasMotion ? .orange : .mint))
 
         return HStack(spacing: 12) {
             Circle()
@@ -119,15 +120,15 @@ struct MotionRadarView: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(
-                    throughWall
-                        ? "Through-Wall Motion"
-                        : (hasMotion ? "Motion Detected" : "Room Quiet")
+                    !isStill
+                        ? "Set Phone Still to Sense"
+                        : (throughWall ? "Through-Wall Motion" : (hasMotion ? "Motion Detected" : "Room Quiet"))
                 )
                 .font(.subheadline.weight(.bold))
                 .foregroundStyle(accent)
 
                 HStack(spacing: 6) {
-                    Text("\(appState.activeLinks.count) links")
+                    Text("\(appState.activeLinks.count) anchors")
                     if !appState.floorPlan.walls.isEmpty {
                         Text("• \(appState.floorPlan.walls.count) walls")
                     }
@@ -141,13 +142,13 @@ struct MotionRadarView: View {
 
             Spacer()
 
-            // Clean Motion Energy Meter Bar
+            // Clean Motion Energy / Stabilizing Meter Bar
             VStack(alignment: .trailing, spacing: 4) {
-                Text(appState.motionGate.isStationary ? "STILL" : "WALKING")
+                Text(isStill ? "ARMED" : (appState.motionGate.stillProgress > 0.05 ? "STABILIZING" : "MOVING"))
                     .font(.system(size: 9, weight: .bold, design: .monospaced))
-                    .foregroundStyle(appState.motionGate.isStationary ? .cyan : .yellow)
+                    .foregroundStyle(isStill ? .mint : .cyan)
 
-                ProgressView(value: min(1.0, intensity / 1.5))
+                ProgressView(value: isStill ? min(1.0, intensity / 1.5) : appState.motionGate.stillProgress)
                     .progressViewStyle(.linear)
                     .tint(accent)
                     .frame(width: 64)

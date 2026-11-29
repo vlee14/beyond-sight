@@ -83,6 +83,12 @@ public final class EmitterLocalizer: Sendable {
 
         // Multi-start around strongest observation + weighted centroid to avoid local minima.
         let strongest = samples.max(by: { $0.rssi < $1.rssi })!.receiverPosition
+        let clampBounds: FloorBounds = {
+            if let fp = floorPlan, !fp.walls.isEmpty {
+                return fp.bounds(padding: 2.5)
+            }
+            return FloorBounds(minX: minX - 6.0, maxX: maxX + 6.0, minY: minY - 6.0, maxY: maxY + 6.0)
+        }()
         let seeds: [Point2D] = [
             Point2D(x: x, y: y),
             strongest,
@@ -157,8 +163,8 @@ public final class EmitterLocalizer: Sendable {
                     continue
                 }
 
-                let nx = cx + max(-1.5, min(1.5, step.0))
-                let ny = cy + max(-1.5, min(1.5, step.1))
+                let nx = max(clampBounds.minX, min(clampBounds.maxX, cx + max(-1.5, min(1.5, step.0))))
+                let ny = max(clampBounds.minY, min(clampBounds.maxY, cy + max(-1.5, min(1.5, step.1))))
                 let np0 = max(-78.0, min(-38.0, cp0 + max(-4.0, min(4.0, step.2))))
 
                 let newCost = evaluateCost(x: nx, y: ny, p0: np0, n: n, samples: samples, floorPlan: floorPlan)
