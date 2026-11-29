@@ -5,26 +5,15 @@ import BeyondSightPhysics
 struct MotionRadarView: View {
     @EnvironmentObject private var appState: AppState
     @State private var showFresnel: Bool = true
-    @State private var showGroundTruth: Bool = true
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 14) {
-                    // Mode switcher: Sandbox Physics Demo vs Live iPhone Sensors
-                    Picker("Sensor Mode", selection: Binding(
-                        get: { appState.isSandboxMode },
-                        set: { appState.setSandboxMode($0) }
-                    )) {
-                        Text("Physics Sandbox").tag(true)
-                        Text("Live 2.4 GHz BLE").tag(false)
-                    }
-                    .pickerStyle(.segmented)
-
-                    // Status & Through-Wall Alert Banner
+                    // Live RF Motion Status Banner
                     alertStatusCard
 
-                    // Main Interactive 2D Floorplan + RTI Heatmap
+                    // Main Live 2D Floorplan + RTI Heatmap
                     FloorPlanCanvasView(
                         floorPlan: appState.floorPlan,
                         rtiFrame: appState.rtiFrame,
@@ -33,21 +22,14 @@ struct MotionRadarView: View {
                         receiverPosition: appState.receiverPosition,
                         trajectory: appState.poseTracker.trajectory,
                         fieldSamples: [],
-                        simulatedHuman: appState.simulatedHumanPosition,
                         showHeatmap: true,
                         showFresnelZones: showFresnel,
-                        showFieldDots: false,
-                        showGroundTruthHuman: appState.isSandboxMode && showGroundTruth,
-                        onTapFloorPoint: { pt in
-                            if appState.isSandboxMode {
-                                appState.setSimulatedHuman(at: pt)
-                            }
-                        }
+                        showFieldDots: false
                     )
-                    .frame(height: 310)
+                    .frame(height: 320)
 
-                    if appState.isSandboxMode {
-                        Text("Tap anywhere on the floorplan (even behind the drywall at x=4m) to place the virtual human, or resume patrol.")
+                    if appState.floorPlan.walls.isEmpty {
+                        Text("Tip: Nearby 2.4 GHz BLE beacons are shown immediately by estimated distance. Open the AR Map tab to scan your real walls with LiDAR RoomPlan and pin exact emitter locations.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -94,40 +76,37 @@ struct MotionRadarView: View {
                                 .toggleStyle(.button)
                                 .font(.caption.weight(.semibold))
 
-                            if appState.isSandboxMode {
-                                Toggle("Auto Patrol", isOn: $appState.sandboxAutoWalk)
-                                    .toggleStyle(.button)
+                            Button {
+                                appState.resetLiveSession()
+                            } label: {
+                                Image(systemName: "arrow.counterclockwise")
                                     .font(.caption.weight(.semibold))
                             }
+                            .buttonStyle(.bordered)
                         }
                     }
                     .padding(12)
                     .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
 
-                    // Active Links Breakdown
+                    // Active Live Links Breakdown
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
-                            Text("ACTIVE FRESNEL LINKS (\(appState.activeLinks.count))")
+                            Text("LIVE FRESNEL LINKS (\(appState.activeLinks.count))")
                                 .font(.caption.weight(.bold))
                                 .foregroundStyle(.secondary)
                             Spacer()
-                            if appState.isSandboxMode {
-                                Toggle("Show Ground Truth", isOn: $showGroundTruth)
-                                    .font(.caption)
-                                    .labelsHidden()
-                                Text("Ground Truth")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
+                            Text(String(format: "%.0f pkt/s", appState.bleScanner.packetsPerSecond))
+                                .font(.system(.caption2, design: .monospaced))
+                                .foregroundStyle(.cyan)
                         }
 
                         if appState.activeLinks.isEmpty {
-                            Text("No stationary anchors positioned yet. Open the AR Map tab to scan your room and pin ambient BLE IoT beacons.")
+                            Text("Listening for nearby 2.4 GHz Bluetooth Low Energy beacons… Make sure Bluetooth permission is granted in Settings.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .padding(.vertical, 8)
                         } else {
-                            ForEach(appState.activeLinks.prefix(6)) { link in
+                            ForEach(appState.activeLinks.prefix(8)) { link in
                                 linkRow(link)
                             }
                         }
@@ -156,7 +135,7 @@ struct MotionRadarView: View {
                 Text(
                     throughWall
                         ? "THROUGH-WALL RF MOTION DETECTED"
-                        : (hasMotion ? "IN-ROOM FRESNEL DISRUPTION" : "RF FIELD QUIET / CALIBRATED")
+                        : (hasMotion ? "RF FRESNEL MOTION DETECTED" : "LIVE RF FIELD QUIET")
                 )
                 .font(.caption.weight(.bold))
                 .foregroundStyle(throughWall ? .red : (hasMotion ? .orange : .mint))
@@ -172,9 +151,9 @@ struct MotionRadarView: View {
             VStack(alignment: .trailing, spacing: 2) {
                 Text(String(format: "%.2f", peakVal))
                     .font(.system(.subheadline, design: .monospaced).weight(.bold))
-                Text(appState.isSandboxMode ? "SIM" : (appState.motionGate.isStationary ? "IMU STILL" : "MOVING"))
+                Text(appState.motionGate.isStationary ? "IMU STILL" : "MOVING")
                     .font(.system(size: 9, weight: .bold, design: .monospaced))
-                    .foregroundStyle(appState.motionGate.isStationary || appState.isSandboxMode ? .cyan : .yellow)
+                    .foregroundStyle(appState.motionGate.isStationary ? .cyan : .yellow)
             }
         }
         .padding(12)

@@ -1,7 +1,7 @@
 import SwiftUI
 import BeyondSightPhysics
 
-/// Tab 2: AR RoomPlan / ARKit Floor Mapping & Ambient IoT RF Source Pinning.
+/// Tab 2: AR RoomPlan / ARKit Floor Mapping & Live Ambient IoT RF Source Pinning.
 struct ScanAndMapView: View {
     @EnvironmentObject private var appState: AppState
     @State private var showingRoomPlanSheet: Bool = false
@@ -28,16 +28,13 @@ struct ScanAndMapView: View {
                                 .foregroundStyle(.cyan)
                         }
 
-                        Text("Scan your room to map walls & doors while CoreBluetooth passively fingerprints nearby IoT beacons. Tap any point on the floorplan below to lock the selected emitter's exact position.")
+                        Text("Scan your room to map real walls & doors while CoreBluetooth passively fingerprints nearby IoT beacons. Select a beacon below, then tap its spot on the map to lock it.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
 
                         HStack(spacing: 10) {
                             if RoomPlanCaptureView.isLiDARRoomPlanSupported {
                                 Button {
-                                    if appState.isSandboxMode {
-                                        appState.setSandboxMode(false)
-                                    }
                                     roomPlanActive = true
                                     showingRoomPlanSheet = true
                                 } label: {
@@ -49,9 +46,6 @@ struct ScanAndMapView: View {
                             }
 
                             Button {
-                                if appState.isSandboxMode {
-                                    appState.setSandboxMode(false)
-                                }
                                 fallbackARActive = true
                                 showingFallbackARSheet = true
                             } label: {
@@ -92,40 +86,36 @@ struct ScanAndMapView: View {
                             receiverPosition: appState.receiverPosition,
                             trajectory: appState.poseTracker.trajectory,
                             fieldSamples: [],
-                            simulatedHuman: nil,
                             showHeatmap: false,
                             showFresnelZones: true,
                             showFieldDots: false,
-                            showGroundTruthHuman: false,
                             onTapFloorPoint: { pt in
                                 if let selID = appState.selectedEmitterID {
                                     appState.pinEmitter(id: selID, at: pt)
                                 }
                             }
                         )
-                        .frame(height: 240)
+                        .frame(height: 245)
                     }
 
                     // Discovered 2.4 GHz BLE Emitters
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
-                            Text("DISCOVERED 2.4 GHZ BLE EMITTERS (\(appState.emitters.count))")
+                            Text("LIVE 2.4 GHZ BLE EMITTERS (\(appState.emitters.count))")
                                 .font(.caption.weight(.bold))
                                 .foregroundStyle(.secondary)
                             Spacer()
-                            if !appState.isSandboxMode {
-                                Text(String(format: "%.1f pkt/s", appState.bleScanner.packetsPerSecond))
-                                    .font(.system(.caption2, design: .monospaced))
-                                    .foregroundStyle(.cyan)
-                            }
+                            Text(String(format: "%.1f pkt/s", appState.bleScanner.packetsPerSecond))
+                                .font(.system(.caption2, design: .monospaced))
+                                .foregroundStyle(.cyan)
                         }
 
                         if appState.sortedEmitters.isEmpty {
-                            Text("Waiting for BLE advertisements… Switch to Live 2.4 GHz BLE or use the Sandbox preset.")
+                            Text("Listening for nearby BLE advertisements… (\(appState.bleScanner.authorizationState))")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         } else {
-                            ForEach(appState.sortedEmitters.prefix(18)) { emitter in
+                            ForEach(appState.sortedEmitters.prefix(20)) { emitter in
                                 emitterRow(emitter)
                             }
                         }
@@ -140,7 +130,7 @@ struct ScanAndMapView: View {
                             .foregroundStyle(.secondary)
 
                         if appState.localNetwork.discoveredDevices.isEmpty {
-                            Text("No mDNS IoT services discovered yet (HomeKit, Matter, Hue, Sonos, AirPlay, Cast, ESPHome appear automatically in Live Mode).")
+                            Text("Listening for HomeKit, Matter, Hue, Sonos, AirPlay, Cast, and ESPHome devices on your Wi-Fi network…")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         } else {
@@ -184,13 +174,23 @@ struct ScanAndMapView: View {
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: iconForKind(emitter.kind))
-                        .foregroundStyle(emitter.isStationaryAnchor ? .mint : .secondary)
+                        .foregroundStyle(emitter.isUserLocked ? .mint : (emitter.isStationaryAnchor ? .cyan : .secondary))
                         .frame(width: 20)
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(emitter.name)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.primary)
+                        HStack(spacing: 5) {
+                            Text(emitter.name)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.primary)
+                            if emitter.isUserLocked {
+                                Text("PINNED")
+                                    .font(.system(size: 8, weight: .bold, design: .monospaced))
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 1)
+                                    .background(Color.mint.opacity(0.2), in: Capsule())
+                                    .foregroundStyle(.mint)
+                            }
+                        }
                         HStack(spacing: 6) {
                             Text("\(emitter.vendor) • \(emitter.kind.rawValue)")
                             if let pos = emitter.position {

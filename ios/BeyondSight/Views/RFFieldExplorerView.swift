@@ -20,11 +20,9 @@ struct RFFieldExplorerView: View {
                         receiverPosition: appState.receiverPosition,
                         trajectory: appState.poseTracker.trajectory,
                         fieldSamples: appState.fieldSamples,
-                        simulatedHuman: nil,
                         showHeatmap: false,
                         showFresnelZones: false,
-                        showFieldDots: true,
-                        showGroundTruthHuman: false
+                        showFieldDots: true
                     )
                     .frame(height: 270)
 

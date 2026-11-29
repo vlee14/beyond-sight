@@ -2,7 +2,7 @@ import SwiftUI
 import BeyondSightPhysics
 
 /// High-FPS SwiftUI Canvas rendering the RoomPlan floorplan, live RTI heatmap,
-/// 2.4 GHz Fresnel link ellipses, IoT emitter pins, receiver pose, and optional tap-to-interact.
+/// 2.4 GHz Fresnel link ellipses, IoT emitter pins, receiver pose, and tap-to-pin interaction.
 struct FloorPlanCanvasView: View {
     let floorPlan: FloorPlan
     let rtiFrame: RTIFrame?
@@ -11,11 +11,9 @@ struct FloorPlanCanvasView: View {
     let receiverPosition: Point2D
     let trajectory: [Point2D]
     let fieldSamples: [FieldVoxelSample]
-    let simulatedHuman: Point2D?
     let showHeatmap: Bool
     let showFresnelZones: Bool
     let showFieldDots: Bool
-    let showGroundTruthHuman: Bool
     var onTapFloorPoint: ((Point2D) -> Void)?
 
     private struct ViewportTransform {
@@ -38,8 +36,27 @@ struct FloorPlanCanvasView: View {
         }
     }
 
+    private func computeBounds() -> FloorBounds {
+        if !floorPlan.walls.isEmpty {
+            return floorPlan.bounds(padding: 0.45)
+        }
+        var minX = receiverPosition.x - 2.5
+        var maxX = receiverPosition.x + 2.5
+        var minY = receiverPosition.y - 2.5
+        var maxY = receiverPosition.y + 2.5
+        for e in emitters {
+            if let p = e.position {
+                minX = min(minX, p.x - 0.7)
+                maxX = max(maxX, p.x + 0.7)
+                minY = min(minY, p.y - 0.7)
+                maxY = max(maxY, p.y + 0.7)
+            }
+        }
+        return FloorBounds(minX: minX, maxX: maxX, minY: minY, maxY: maxY)
+    }
+
     private func makeTransform(size: CGSize) -> ViewportTransform {
-        let bounds = floorPlan.bounds(padding: 0.45)
+        let bounds = computeBounds()
         let pad: Double = 18.0
         let availW = max(10.0, Double(size.width) - pad * 2)
         let availH = max(10.0, Double(size.height) - pad * 2)
@@ -100,17 +117,7 @@ struct FloorPlanCanvasView: View {
                     context.stroke(reticle, with: .color(.orange), style: StrokeStyle(lineWidth: 2, dash: [4, 3]))
                 }
 
-                // 10. Optional Sandbox ground-truth human marker
-                if showGroundTruthHuman, let human = simulatedHuman {
-                    let hp = vp.toScreen(human)
-                    let outer = Path(ellipseIn: CGRect(x: hp.x - 10, y: hp.y - 10, width: 20, height: 20))
-                    context.fill(outer, with: .color(.white.opacity(0.22)))
-                    context.stroke(outer, with: .color(.white), lineWidth: 1.8)
-                    let label = Text("SIM HUMAN").font(.system(size: 8, weight: .bold, design: .monospaced)).foregroundColor(.white)
-                    context.draw(label, at: CGPoint(x: hp.x, y: hp.y - 16))
-                }
-
-                // 11. iPhone receiver position
+                // 10. iPhone receiver position
                 let rx = vp.toScreen(receiverPosition)
                 let rxRing = Path(ellipseIn: CGRect(x: rx.x - 11, y: rx.y - 11, width: 22, height: 22))
                 context.fill(rxRing, with: .color(.cyan.opacity(0.25)))
@@ -189,7 +196,6 @@ struct FloorPlanCanvasView: View {
     private func drawFieldDots(context: inout GraphicsContext, vp: ViewportTransform) {
         for sample in fieldSamples {
             let p = vp.toScreen(sample.position)
-            // Normalize RSSI from -92 dBm (weak) to -45 dBm (strong)
             let norm = max(0.0, min(1.0, (sample.meanRSSI + 92.0) / 47.0))
             let color = Color(hue: 0.62 - 0.52 * norm, saturation: 0.88, brightness: 0.95)
             let dot = Path(ellipseIn: CGRect(x: p.x - 9, y: p.y - 9, width: 18, height: 18))
@@ -230,7 +236,6 @@ struct FloorPlanCanvasView: View {
                 width = 1.0
             }
 
-            // Draw Fresnel ellipse envelope
             let mid = CGPoint(x: (p1.x + p2.x) * 0.5, y: (p1.y + p2.y) * 0.5)
             let dx = p2.x - p1.x
             let dy = p2.y - p1.y
@@ -246,7 +251,6 @@ struct FloorPlanCanvasView: View {
             ellipseCtx.fill(ellipsePath, with: .color(color.opacity(link.motionZScore >= 2.0 ? 0.16 : 0.04)))
             ellipseCtx.stroke(ellipsePath, with: .color(color.opacity(0.32)), style: StrokeStyle(lineWidth: 0.8, dash: [3, 3]))
 
-            // Draw link centerline
             var line = Path()
             line.move(to: p1)
             line.addLine(to: p2)
@@ -275,14 +279,12 @@ struct FloorPlanCanvasView: View {
         for emitter in emitters {
             guard let pos = emitter.position else { continue }
             let pt = vp.toScreen(pos)
-            let color: Color = emitter.isStationaryAnchor ? .mint : .gray
+            let color: Color = emitter.isUserLocked ? .mint : (emitter.isStationaryAnchor ? .cyan : .gray)
 
-            // Position uncertainty ring
-            let uncR = CGFloat(min(32.0, max(7.0, emitter.positionUncertaintyMeters * vp.scale * 0.35)))
+            let uncR = CGFloat(min(30.0, max(7.0, emitter.positionUncertaintyMeters * vp.scale * 0.3)))
             let ring = Path(ellipseIn: CGRect(x: pt.x - uncR, y: pt.y - uncR, width: uncR * 2, height: uncR * 2))
             context.stroke(ring, with: .color(color.opacity(0.35)), lineWidth: 1)
 
-            // Emitter node dot
             let node = Path(ellipseIn: CGRect(x: pt.x - 4.5, y: pt.y - 4.5, width: 9, height: 9))
             context.fill(node, with: .color(color))
 

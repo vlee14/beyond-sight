@@ -47,7 +47,7 @@ struct PhysicsLabView: View {
                         oscilloscopeCard(link: link)
                         fresnelPhysicsCard(link: link)
                     } else {
-                        Text("No active RF link selected. Start Physics Sandbox or pin a BLE emitter in AR Map.")
+                        Text("Listening for live 2.4 GHz BLE beacons… Once a nearby emitter is detected, its real-time RSSI oscilloscope and Fresnel metrics appear here.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .padding()

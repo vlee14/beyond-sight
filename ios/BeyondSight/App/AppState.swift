@@ -4,10 +4,10 @@ import SwiftUI
 import BeyondSightPhysics
 
 /// Central application coordinator linking live iOS sensors, AR room geometry,
-/// the `BeyondSightPhysics` localization & RTI engine, and the built-in physics sandbox simulator.
+/// and the `BeyondSightPhysics` localization & RTI engine.
 @MainActor
 final class AppState: ObservableObject {
-    // MARK: - Services
+    // MARK: - Live Sensor Services
     let bleScanner = BLEScannerService()
     let localNetwork = LocalNetworkService()
     let motionGate = MotionGateService()
@@ -18,25 +18,21 @@ final class AppState: ObservableObject {
     private let localizer = EmitterLocalizer(minSamplesRequired: 6, minBaselineMeters: 0.75)
     private let linkProcessor = RFLinkProcessor(varianceWindowSeconds: 3.0)
     private let rtiSolver = RTISolver()
-    private var simulator = RFPhysicsSimulator()
 
     // MARK: - Published UI State
-    @Published var isSandboxMode: Bool = true
-    @Published var sandboxAutoWalk: Bool = true
-    @Published var floorPlan: FloorPlan = .demoTwoRoomApartment()
-    @Published var receiverPosition: Point2D = Point2D(x: 1.3, y: 2.5)
+    @Published var floorPlan: FloorPlan = FloorPlan(name: "Live Space (Scan Room for Walls)")
+    @Published var receiverPosition: Point2D = .zero
     @Published var receiverHeading: Double = 0.0
     @Published var emitters: [String: RFEmitter] = [:]
     @Published var activeLinks: [RFLinkState] = []
     @Published var rtiFrame: RTIFrame?
-    @Published var rtiMode: RTIMode = .fused
+    @Published var rtiMode: RTIMode = .variance
     @Published var isBaselinesLocked: Bool = false
     @Published var selectedEmitterID: String?
     @Published var fieldSamples: [FieldVoxelSample] = []
     @Published var pathLossFit: PathLossFit?
-    @Published var simulatedHumanPosition: Point2D?
     @Published var manualRoomCorners: [Point2D] = []
-    @Published var statusBanner: String = "Physics Sandbox active — switch to Live Sensors anytime"
+    @Published var statusBanner: String = "Starting live 2.4 GHz BLE + Bonjour passive sensing…"
 
     // Per-emitter walk-around samples for synthetic-aperture localization & path-loss fitting.
     private var walkSamples: [String: [RFSample]] = [:]
@@ -47,9 +43,156 @@ final class AppState: ObservableObject {
     init() {
         forwardServiceUpdates()
         wireCallbacks()
-        loadSandboxPreset()
+        startLiveSensors()
         startPhysicsLoop()
     }
+
+    // MARK: - Live Sensor Lifecycle
+
+    func startLiveSensors() {
+        bleScanner.startScanning()
+        localNetwork.startBrowsing()
+        motionGate.start()
+        statusBanner = "Scanning ambient 2.4 GHz BLE & local IoT beacons…"
+    }
+
+    func resetLiveSession() {
+        linkProcessor.reset()
+        rtiSolver.invalidateCache()
+        isBaselinesLocked = false
+        emitters.removeAll()
+        activeLinks.removeAll()
+        walkSamples.removeAll()
+        fieldSamples.removeAll()
+        pathLossFit = nil
+        selectedEmitterID = nil
+        rtiFrame = nil
+        poseTracker.resetTrajectory()
+        statusBanner = "Live RF session cleared — rediscovering nearby emitters…"
+    }
+
+    // MARK: - Calibration & Room Actions
+
+    func calibrateEmptyRoomBaseline() {
+        linkProcessor.lockBaselines()
+        isBaselinesLocked = true
+        if rtiMode == .variance {
+            rtiMode = .fused
+        }
+        statusBanner = "Empty-room RF baseline locked (Fused Shadow + Variance RTI)"
+    }
+
+    func unlockAdaptiveBaseline() {
+        linkProcessor.unlockBaselines()
+        isBaselinesLocked = false
+        statusBanner = "Adaptive baseline active — no empty-room calibration needed"
+    }
+
+    func applyScannedFloorPlan(_ plan: FloorPlan) {
+        floorPlan = plan
+        rtiSolver.invalidateCache()
+        recomputeAllLocalizations(force: true)
+        statusBanner = "RoomPlan mapped: \(plan.walls.count) walls, \(plan.doors.count) doors"
+    }
+
+    func addManualRoomCorner() {
+        manualRoomCorners.append(receiverPosition)
+        rebuildFloorPlanFromManualCorners()
+    }
+
+    func clearManualRoomCorners() {
+        manualRoomCorners.removeAll()
+        floorPlan = FloorPlan(name: "Live Space (Scan Room for Walls)")
+        rtiSolver.invalidateCache()
+    }
+
+    /// Manually pins or moves an emitter to a specific 2D floorplan coordinate and locks it as a stationary anchor.
+    func pinEmitter(id: String, at point: Point2D) {
+        guard var emitter = emitters[id] else { return }
+        emitter.position = point
+        emitter.positionUncertaintyMeters = 0.25
+        emitter.isStationaryAnchor = true
+        emitter.isUserLocked = true
+        emitters[id] = emitter
+        rtiSolver.invalidateCache()
+        recomputePathLossFit()
+        statusBanner = "Pinned \(emitter.name) at (\(String(format: "%.1f", point.x))m, \(String(format: "%.1f", point.y))m)"
+    }
+
+    func toggleAnchorStatus(id: String) {
+        guard var emitter = emitters[id] else { return }
+        emitter.isStationaryAnchor.toggle()
+        emitters[id] = emitter
+        rtiSolver.invalidateCache()
+    }
+
+    func recomputePathLossFit() {
+        guard let eid = selectedEmitterID,
+              let emitter = emitters[eid],
+              let pos = emitter.position,
+              let samples = walkSamples[eid] else {
+            pathLossFit = nil
+            return
+        }
+        pathLossFit = PathLossAnalyzer.fit(samples: samples, emitterPosition: pos, floorPlan: floorPlan)
+    }
+
+    func exportSessionJSON() -> String {
+        struct ExportPayload: Codable {
+            let exportedAt: Date
+            let floorPlan: FloorPlan
+            let receiverPosition: Point2D
+            let emitters: [RFEmitter]
+            let activeLinks: [RFLinkState]
+            let fieldSampleCount: Int
+        }
+        let payload = ExportPayload(
+            exportedAt: Date(),
+            floorPlan: floorPlan,
+            receiverPosition: receiverPosition,
+            emitters: Array(emitters.values),
+            activeLinks: activeLinks,
+            fieldSampleCount: fieldSamples.count
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        guard let data = try? encoder.encode(payload), let str = String(data: data, encoding: .utf8) else {
+            return "{}"
+        }
+        return str
+    }
+
+    var sortedEmitters: [RFEmitter] {
+        emitters.values.sorted { lhs, rhs in
+            if lhs.isUserLocked != rhs.isUserLocked {
+                return lhs.isUserLocked
+            }
+            if lhs.isStationaryAnchor != rhs.isStationaryAnchor {
+                return lhs.isStationaryAnchor
+            }
+            return lhs.lastRSSI > rhs.lastRSSI
+        }
+    }
+
+    /// Active anchors fed into the RTI & Fresnel Radar (prefers locked/localized stationary emitters,
+    /// capped to the top 14 strongest active beacons so the radar stays responsive and readable).
+    var stationaryAnchors: [RFEmitter] {
+        let now = Date()
+        let fresh = emitters.values.filter { emitter in
+            emitter.isStationaryAnchor &&
+            emitter.position != nil &&
+            now.timeIntervalSince(emitter.lastSeen) < 20.0
+        }
+        return Array(
+            fresh.sorted { lhs, rhs in
+                if lhs.isUserLocked != rhs.isUserLocked { return lhs.isUserLocked }
+                return lhs.lastRSSI > rhs.lastRSSI
+            }.prefix(14)
+        )
+    }
+
+    // MARK: - Private Wiring & Physics Tick
 
     private func forwardServiceUpdates() {
         bleScanner.objectWillChange
@@ -69,190 +212,6 @@ final class AppState: ObservableObject {
             .store(in: &cancellables)
     }
 
-    // MARK: - Mode Switching
-
-    func setSandboxMode(_ enabled: Bool) {
-        isSandboxMode = enabled
-        linkProcessor.reset()
-        rtiSolver.invalidateCache()
-        isBaselinesLocked = false
-        walkSamples.removeAll()
-        fieldSamples.removeAll()
-        pathLossFit = nil
-
-        if enabled {
-            bleScanner.stopScanning()
-            localNetwork.stopBrowsing()
-            motionGate.stop()
-            loadSandboxPreset()
-            statusBanner = "Physics Sandbox active — virtual human patrols behind drywall"
-        } else {
-            simulatedHumanPosition = nil
-            emitters.removeAll()
-            activeLinks.removeAll()
-            rtiFrame = nil
-            floorPlan = FloorPlan(name: "Live Space (Scan Room to Populate)", walls: [], doors: [], objects: [])
-            receiverPosition = .zero
-            bleScanner.startScanning()
-            localNetwork.startBrowsing()
-            motionGate.start()
-            statusBanner = "Live passive 2.4 GHz BLE + Bonjour sensing active"
-        }
-    }
-
-    func loadSandboxPreset() {
-        simulator = RFPhysicsSimulator(
-            floorPlan: .demoTwoRoomApartment(),
-            receiverPosition: Point2D(x: 1.3, y: 2.5),
-            noiseStdDB: 1.0,
-            seed: 42
-        )
-        floorPlan = simulator.floorPlan
-        receiverPosition = simulator.receiverPosition
-        emitters = Dictionary(uniqueKeysWithValues: simulator.emitters.map { ($0.id, $0) })
-        selectedEmitterID = simulator.emitters.first(where: { $0.id == "sim-studio" })?.id ?? simulator.emitters.first?.id
-        linkProcessor.reset()
-        rtiSolver.invalidateCache()
-
-        // Warm up 15 empty-room baseline samples so Attenuation RTI starts cleanly calibrated.
-        simulator.humanPosition = nil
-        var t: TimeInterval = 0
-        for _ in 0..<15 {
-            t += 0.15
-            for sample in simulator.sampleAll(at: t) {
-                linkProcessor.ingest(emitterID: sample.emitterID, rssi: sample.rssi, timestamp: t, phoneIsStationary: true)
-            }
-        }
-        linkProcessor.lockBaselines()
-        isBaselinesLocked = true
-
-        // Pre-seed walk-around samples for the Path-Loss & RF Field Explorer demo tabs.
-        seedSandboxFieldSamples()
-    }
-
-    // MARK: - Actions
-
-    func calibrateEmptyRoomBaseline() {
-        linkProcessor.lockBaselines()
-        isBaselinesLocked = true
-        statusBanner = "Empty-room RF baseline locked for Attenuation RTI"
-    }
-
-    func unlockAdaptiveBaseline() {
-        linkProcessor.unlockBaselines()
-        isBaselinesLocked = false
-        statusBanner = "Adaptive EWMA baseline unlocked"
-    }
-
-    func applyScannedFloorPlan(_ plan: FloorPlan) {
-        floorPlan = plan
-        rtiSolver.invalidateCache()
-        recomputeAllLocalizations(force: true)
-        statusBanner = "RoomPlan captured: \(plan.walls.count) walls, \(plan.doors.count) doors"
-    }
-
-    func addManualRoomCorner() {
-        manualRoomCorners.append(receiverPosition)
-        rebuildFloorPlanFromManualCorners()
-    }
-
-    func clearManualRoomCorners() {
-        manualRoomCorners.removeAll()
-        if !isSandboxMode {
-            floorPlan = FloorPlan(name: "Live Space", walls: [], doors: [], objects: [])
-            rtiSolver.invalidateCache()
-        }
-    }
-
-    /// Manually pins or moves an emitter to a specific 2D floorplan coordinate and locks it as a stationary anchor.
-    func pinEmitter(id: String, at point: Point2D) {
-        guard var emitter = emitters[id] else { return }
-        emitter.position = point
-        emitter.positionUncertaintyMeters = 0.25
-        emitter.isStationaryAnchor = true
-        emitter.isUserLocked = true
-        emitters[id] = emitter
-        rtiSolver.invalidateCache()
-        statusBanner = "Pinned \(emitter.name) at (\(String(format: "%.1f", point.x))m, \(String(format: "%.1f", point.y))m)"
-    }
-
-    func toggleAnchorStatus(id: String) {
-        guard var emitter = emitters[id] else { return }
-        emitter.isStationaryAnchor.toggle()
-        emitters[id] = emitter
-        rtiSolver.invalidateCache()
-    }
-
-    func setSimulatedHuman(at point: Point2D?) {
-        guard isSandboxMode else { return }
-        sandboxAutoWalk = false
-        simulator.humanPosition = point
-        simulator.humanMotionSpeed = point == nil ? 0.0 : 0.85
-        simulatedHumanPosition = point
-    }
-
-    func setReceiverPosition(_ point: Point2D) {
-        receiverPosition = point
-        if isSandboxMode {
-            simulator.receiverPosition = point
-        }
-        rtiSolver.invalidateCache()
-    }
-
-    func recomputePathLossFit() {
-        guard let eid = selectedEmitterID,
-              let emitter = emitters[eid],
-              let pos = emitter.position,
-              let samples = walkSamples[eid] else {
-            pathLossFit = nil
-            return
-        }
-        pathLossFit = PathLossAnalyzer.fit(samples: samples, emitterPosition: pos, floorPlan: floorPlan)
-    }
-
-    func exportSessionJSON() -> String {
-        struct ExportPayload: Codable {
-            let exportedAt: Date
-            let isSandboxMode: Bool
-            let floorPlan: FloorPlan
-            let receiverPosition: Point2D
-            let emitters: [RFEmitter]
-            let activeLinks: [RFLinkState]
-            let fieldSampleCount: Int
-        }
-        let payload = ExportPayload(
-            exportedAt: Date(),
-            isSandboxMode: isSandboxMode,
-            floorPlan: floorPlan,
-            receiverPosition: receiverPosition,
-            emitters: Array(emitters.values),
-            activeLinks: activeLinks,
-            fieldSampleCount: fieldSamples.count
-        )
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        encoder.dateEncodingStrategy = .iso8601
-        guard let data = try? encoder.encode(payload), let str = String(data: data, encoding: .utf8) else {
-            return "{}"
-        }
-        return str
-    }
-
-    var sortedEmitters: [RFEmitter] {
-        emitters.values.sorted { lhs, rhs in
-            if lhs.isStationaryAnchor != rhs.isStationaryAnchor {
-                return lhs.isStationaryAnchor
-            }
-            return lhs.lastRSSI > rhs.lastRSSI
-        }
-    }
-
-    var stationaryAnchors: [RFEmitter] {
-        emitters.values.filter { $0.isStationaryAnchor && $0.position != nil }
-    }
-
-    // MARK: - Private Wiring & Physics Tick
-
     private func wireCallbacks() {
         bleScanner.onObservation = { [weak self] obs in
             Task { @MainActor in
@@ -262,7 +221,7 @@ final class AppState: ObservableObject {
 
         poseTracker.onPoseUpdate = { [weak self] floorPt, heading in
             Task { @MainActor in
-                guard let self, !self.isSandboxMode else { return }
+                guard let self else { return }
                 self.receiverPosition = floorPt
                 self.receiverHeading = heading
             }
@@ -276,16 +235,27 @@ final class AppState: ObservableObject {
     }
 
     private func handleLiveBLEObservation(_ obs: BLEObservation) {
-        guard !isSandboxMode else { return }
+        let tx = obs.txPowerHint ?? -59.0
+        var emitter: RFEmitter
+        if let existing = emitters[obs.emitterID] {
+            emitter = existing
+        } else {
+            // Assign a deterministic initial radial estimate from log-distance path loss
+            // so live links & RTI render immediately even before walking with ARKit/RoomPlan.
+            let initPos = initialRadialEstimate(emitterID: obs.emitterID, rssi: obs.rssi, txPower: tx)
+            let autoAnchor = obs.kind.likelyStationary || obs.rssi >= -78.0
+            emitter = RFEmitter(
+                id: obs.emitterID,
+                name: obs.name,
+                vendor: obs.vendor,
+                kind: obs.kind,
+                position: initPos,
+                positionUncertaintyMeters: 2.5,
+                txPowerAt1m: tx,
+                isStationaryAnchor: autoAnchor && obs.kind != .wearable
+            )
+        }
 
-        var emitter = emitters[obs.emitterID] ?? RFEmitter(
-            id: obs.emitterID,
-            name: obs.name,
-            vendor: obs.vendor,
-            kind: obs.kind,
-            txPowerAt1m: obs.txPowerHint ?? -59.0,
-            isStationaryAnchor: obs.kind.likelyStationary
-        )
         emitter.lastRSSI = obs.rssi
         emitter.lastSeen = Date()
         emitter.sampleCount += 1
@@ -349,6 +319,24 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// Deterministic radial placement from log-distance path loss before AR walk triangulation refines bearing.
+    private func initialRadialEstimate(emitterID: String, rssi: Double, txPower: Double) -> Point2D {
+        let exponent = 2.4
+        let rawDist = pow(10.0, (txPower - rssi) / (10.0 * exponent))
+        let clampedDist = max(0.8, min(5.5, rawDist))
+        // Deterministic golden-angle spread from emitter UUID hash so initial nodes don't overlap.
+        var hash: UInt64 = 1469598103934665603
+        for byte in emitterID.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1099511628211
+        }
+        let angle = Double(hash % 3600) * (Double.pi / 1800.0)
+        return Point2D(
+            x: receiverPosition.x + clampedDist * cos(angle),
+            y: receiverPosition.y + clampedDist * sin(angle)
+        )
+    }
+
     private func handleCSIPacket(_ packet: CSIPacket) {
         let emitterID = "csi-\(packet.nodeID)"
         if emitters[emitterID] == nil {
@@ -364,7 +352,6 @@ final class AppState: ObservableObject {
                 lastRSSI: packet.rssi
             )
         }
-        // Inject CSI subcarrier energy scaled into equivalent dB perturbation for RTI fusion.
         let effectiveRSSI = packet.rssi - packet.subcarrierEnergy * 0.4
         linkProcessor.ingest(
             emitterID: emitterID,
@@ -405,24 +392,7 @@ final class AppState: ObservableObject {
     }
 
     private func physicsTick() {
-        let now: TimeInterval
-        if isSandboxMode {
-            simulator.advanceHuman(dt: 0.15, autoWalk: sandboxAutoWalk)
-            simulatedHumanPosition = simulator.humanPosition
-            now = Date().timeIntervalSinceReferenceDate
-            for sample in simulator.sampleAll(at: now) {
-                linkProcessor.ingest(emitterID: sample.emitterID, rssi: sample.rssi, timestamp: now, phoneIsStationary: true)
-                if var em = emitters[sample.emitterID] {
-                    em.lastRSSI = sample.rssi
-                    em.lastSeen = Date()
-                    em.sampleCount += 1
-                    emitters[sample.emitterID] = em
-                }
-            }
-        } else {
-            now = Date().timeIntervalSinceReferenceDate
-        }
-
+        let now = Date().timeIntervalSinceReferenceDate
         let anchors = stationaryAnchors
         let links = linkProcessor.evaluateLinks(
             anchors: anchors,
@@ -432,8 +402,34 @@ final class AppState: ObservableObject {
         )
         activeLinks = links
 
-        let grid = VoxelGrid(bounds: floorPlan.bounds(padding: 0.25), cellSize: 0.36, maxVoxels: 420)
+        if !emitters.isEmpty {
+            statusBanner = "\(bleScanner.authorizationState) • \(emitters.count) beacons • \(links.count) active links (\(String(format: "%.0f", bleScanner.packetsPerSecond)) pkt/s)"
+        } else {
+            statusBanner = "\(bleScanner.authorizationState) • Listening for nearby 2.4 GHz BLE beacons…"
+        }
+
+        let bounds = effectiveBounds(anchors: anchors)
+        let grid = VoxelGrid(bounds: bounds, cellSize: 0.36, maxVoxels: 420)
         rtiFrame = rtiSolver.solve(links: links, grid: grid, mode: rtiMode, timestamp: now)
+    }
+
+    private func effectiveBounds(anchors: [RFEmitter]) -> FloorBounds {
+        if !floorPlan.walls.isEmpty {
+            return floorPlan.bounds(padding: 0.35)
+        }
+        var minX = receiverPosition.x - 2.5
+        var maxX = receiverPosition.x + 2.5
+        var minY = receiverPosition.y - 2.5
+        var maxY = receiverPosition.y + 2.5
+        for a in anchors {
+            if let p = a.position {
+                minX = min(minX, p.x - 0.6)
+                maxX = max(maxX, p.x + 0.6)
+                minY = min(minY, p.y - 0.6)
+                maxY = max(maxY, p.y + 0.6)
+            }
+        }
+        return FloorBounds(minX: minX, maxX: maxX, minY: minY, maxY: maxY)
     }
 
     private func rebuildFloorPlanFromManualCorners() {
@@ -447,25 +443,5 @@ final class AppState: ObservableObject {
         }
         floorPlan = FloorPlan(name: "ARKit Corner-Mapped Room", walls: walls)
         rtiSolver.invalidateCache()
-    }
-
-    private func seedSandboxFieldSamples() {
-        guard let target = simulator.emitters.first(where: { $0.id == "sim-studio" }),
-              let ePos = target.position else { return }
-        var samples: [RFSample] = []
-        var field: [FieldVoxelSample] = []
-
-        for ix in 0..<8 {
-            for iy in 0..<5 {
-                let pt = Point2D(x: 0.6 + Double(ix) * 0.95, y: 0.6 + Double(iy) * 0.95)
-                let rssi = simulator.simulateRSSI(emitter: target, emitterPos: ePos, receiverPos: pt)
-                let walls = floorPlan.wallCrossings(from: pt, to: ePos).count
-                samples.append(RFSample(emitterID: target.id, timestamp: Double(samples.count), rssi: rssi, receiverPosition: pt))
-                field.append(FieldVoxelSample(position: pt, meanRSSI: rssi, emitterID: target.id, wallCrossings: walls, timestamp: Double(field.count)))
-            }
-        }
-        walkSamples[target.id] = samples
-        fieldSamples = field
-        pathLossFit = PathLossAnalyzer.fit(samples: samples, emitterPosition: ePos, floorPlan: floorPlan)
     }
 }
