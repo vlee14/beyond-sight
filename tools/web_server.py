@@ -25,6 +25,7 @@ LOGS_DIR = REPO_ROOT / "logs"
 
 mimetypes.add_type("application/javascript", ".js")
 mimetypes.add_type("text/css", ".css")
+mimetypes.add_type("application/wasm", ".wasm")
 
 
 def discover_iphone_server() -> str | None:
