@@ -395,4 +395,39 @@ mod tests {
         );
         assert!(g.centers.len() >= 16);
     }
+
+    #[test]
+    fn test_signal_cleanup_burst_diversity_and_kalman() {
+        let mut proc = crate::link_processor::RFLinkProcessor::default();
+        let plan = FloorPlan::default();
+        let anchor = crate::types::RFEmitter {
+            id: "ble1".into(),
+            name: "Smart TV".into(),
+            vendor: "Samsung".into(),
+            kind: "Smart TV".into(),
+            position: Some(Point2D::new(3.0, 0.0)),
+            position_uncertainty_meters: 0.5,
+            tx_power_at1m: -59.0,
+            path_loss_exponent: 2.4,
+            is_stationary_anchor: true,
+            is_user_locked: true,
+            mobility: "Stationary".into(),
+            last_rssi: -65.0,
+            last_seen_ts: 0.0,
+            sample_count: 10,
+        };
+
+        // Feed 15 stationary 3-channel bursts (ch37=-65, ch38=-74 deep fade, ch39=-66) within 40ms
+        for step in 0..15 {
+            let t = step as f64 * 0.3;
+            proc.ingest("ble1", -65.0, t, true);
+            proc.ingest("ble1", -74.0, t + 0.02, true);
+            proc.ingest("ble1", -66.0, t + 0.04, true);
+        }
+        let quiet_links = proc.evaluate_links(&[anchor.clone()], Point2D::new(0.0, 0.0), &plan, 4.3);
+        assert_eq!(quiet_links.len(), 1);
+        // Burst diversity + Hampel + 1D Kalman should collapse the 9 dB channel-fade sawtooth
+        assert!(quiet_links[0].rolling_variance < 1.5, "Expected low quiet variance, got {}", quiet_links[0].rolling_variance);
+        assert!(quiet_links[0].raw_rssi > -67.5, "Expected upper-diversity merge near -65.5 dBm, got {}", quiet_links[0].raw_rssi);
+    }
 }

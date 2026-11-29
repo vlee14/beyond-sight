@@ -115,11 +115,12 @@ public final class RTISolver {
             }
         }
 
-        // 1. Packet-rate confidence-weighted link measurement vector y in R^N
+        // 1. Packet-rate confidence & soft noise-floor Z-gate weighted measurement vector y in R^N
         var y = Array(repeating: 0.0, count: n)
         for i in 0..<n {
             let link = ordered[i]
             let rateConf = max(0.4, min(1.0, link.packetRateHz / 1.2))
+            let zGate = max(0.18, min(1.0, (link.motionZScore - 0.7) / 1.1))
             let raw: Double
             switch mode {
             case .attenuation:
@@ -129,7 +130,7 @@ public final class RTISolver {
             case .fused:
                 raw = 0.55 * max(0.0, link.attenuationDB) + 0.45 * max(0.0, link.rollingVariance.squareRoot() * 1.4)
             }
-            y[i] = raw * rateConf
+            y[i] = raw * rateConf * zGate
         }
 
         // Matrix-vector product: x_raw = Pi * y

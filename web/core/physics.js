@@ -134,7 +134,17 @@ export class RFLinkProcessor {
       const id = item.emitterId ?? item.emitterID;
       if (!id) continue;
       this.buffers.set(id, {
-        rawTriplet: [],
+        burstT0: -Infinity,
+        burstVals: [],
+        rawWindow: [],
+        kfX: item.baselineMean,
+        kfP: 4.0,
+        kfTs: 0,
+        kfInit: false,
+        prevKfX: item.baselineMean,
+        prevKfP: 4.0,
+        prevKfTs: 0,
+        prevKfInit: false,
         samples: [],
         baselineMean: item.baselineMean,
         baselineVariance: Math.max(1.2, item.baselineVariance ?? 2.5),
@@ -143,12 +153,57 @@ export class RFLinkProcessor {
     }
   }
 
+  _hampel(win, latest) {
+    if (win.length < 3) return latest;
+    const s = [...win].sort((a, b) => a - b);
+    const med = s[Math.floor(s.length / 2)];
+    const devs = win.map((v) => Math.abs(v - med)).sort((a, b) => a - b);
+    const mad = Math.max(1.2, devs[Math.floor(devs.length / 2)] * 1.4826);
+    if (Math.abs(latest - med) > 2.2 * mad) return med;
+    return 0.55 * latest + 0.45 * med;
+  }
+
+  _applyKalman(buf, cleaned, timestamp, fromPrev) {
+    const init = fromPrev ? buf.prevKfInit : buf.kfInit;
+    const x0 = fromPrev ? buf.prevKfX : buf.kfX;
+    const p0 = fromPrev ? buf.prevKfP : buf.kfP;
+    const ts0 = fromPrev ? buf.prevKfTs : buf.kfTs;
+    if (!init) {
+      buf.kfX = cleaned;
+      buf.kfP = 4.0;
+      buf.kfTs = timestamp;
+      buf.kfInit = true;
+      return cleaned;
+    }
+    const dt = Math.max(0.05, Math.min(2.0, timestamp - ts0));
+    const innov = cleaned - x0;
+    const qRate = Math.abs(innov) < 3.5 ? 1.8 : 6.5;
+    const pPred = p0 + qRate * dt;
+    const k = pPred / (pPred + 4.5);
+    const xNew = x0 + k * innov;
+    buf.kfX = xNew;
+    buf.kfP = (1 - k) * pPred;
+    buf.kfTs = timestamp;
+    buf.kfInit = true;
+    return xNew;
+  }
+
   ingest(emitterID, rssi, timestamp, phoneIsStationary = true) {
     if (!(rssi > -115 && rssi < 0)) return;
     let buf = this.buffers.get(emitterID);
     if (!buf) {
       buf = {
-        rawTriplet: [rssi],
+        burstT0: timestamp,
+        burstVals: [rssi],
+        rawWindow: [rssi],
+        kfX: rssi,
+        kfP: 4.0,
+        kfTs: timestamp,
+        kfInit: true,
+        prevKfX: rssi,
+        prevKfP: 4.0,
+        prevKfTs: timestamp,
+        prevKfInit: false,
         samples: [{ timestamp, rssi }],
         baselineMean: rssi,
         baselineVariance: 2.5,
@@ -158,12 +213,35 @@ export class RFLinkProcessor {
       return;
     }
 
-    buf.rawTriplet.push(rssi);
-    if (buf.rawTriplet.length > 3) buf.rawTriplet.shift();
     let val = rssi;
     if (this.useMedian3) {
-      const s = [...buf.rawTriplet].sort((a, b) => a - b);
-      val = s[Math.floor(s.length / 2)];
+      const sameBurst = (timestamp - buf.burstT0) >= 0 && (timestamp - buf.burstT0) <= 0.12 && buf.burstVals.length > 0 && buf.samples.length > 0;
+      if (sameBurst) {
+        if (buf.burstVals.length < 6) buf.burstVals.push(rssi);
+        const sb = [...buf.burstVals].sort((a, b) => a - b);
+        const comb = sb.length === 2
+          ? 0.65 * sb[1] + 0.35 * sb[0]
+          : sb.slice(Math.floor(sb.length / 2)).reduce((a, b) => a + b, 0) / (sb.length - Math.floor(sb.length / 2));
+        buf.rawWindow[buf.rawWindow.length - 1] = comb;
+        const hampel = this._hampel(buf.rawWindow, comb);
+        const smooth = this._applyKalman(buf, hampel, timestamp, true);
+        buf.samples[buf.samples.length - 1] = { timestamp, rssi: smooth };
+        return;
+      }
+      buf.prevKfInit = buf.kfInit;
+      buf.prevKfX = buf.kfX;
+      buf.prevKfP = buf.kfP;
+      buf.prevKfTs = buf.kfTs;
+      buf.burstT0 = timestamp;
+      buf.burstVals = [rssi];
+      buf.rawWindow.push(rssi);
+      if (buf.rawWindow.length > 5) buf.rawWindow.shift();
+      val = this._applyKalman(buf, this._hampel(buf.rawWindow, rssi), timestamp, false);
+    } else {
+      buf.burstT0 = -Infinity;
+      buf.burstVals = [];
+      buf.rawWindow.push(rssi);
+      if (buf.rawWindow.length > 5) buf.rawWindow.shift();
     }
 
     buf.samples.push({ timestamp, rssi: val });
@@ -173,7 +251,7 @@ export class RFLinkProcessor {
 
     if (!buf.isLocked && phoneIsStationary) {
       const delta = val - buf.baselineMean;
-      const alpha = Math.abs(delta) > 4.0 ? this.baselineAlpha * 0.15 : this.baselineAlpha;
+      const alpha = Math.abs(delta) > 4.0 ? this.baselineAlpha * 0.12 : this.baselineAlpha;
       buf.baselineMean += alpha * delta;
       buf.baselineVariance = Math.max(
         1.2,
@@ -198,7 +276,11 @@ export class RFLinkProcessor {
 
       let variance = 0;
       if (active.length >= 2) {
-        variance = active.reduce((acc, s) => acc + (s.rssi - mean) ** 2, 0) / (active.length - 1);
+        const clipDB = Math.max(5.0, Math.max(this.noiseFloorDB, Math.sqrt(buf.baselineVariance)) * 3.0);
+        variance = active.reduce((acc, s) => {
+          const d = Math.max(-clipDB, Math.min(clipDB, s.rssi - mean));
+          return acc + d * d;
+        }, 0) / (active.length - 1);
       }
 
       const attenuationDB = Math.max(0, buf.baselineMean - mean);
@@ -308,13 +390,17 @@ export class RTISolver {
     const y = new Float64Array(n);
     for (let i = 0; i < n; i++) {
       const l = ordered[i];
+      const conf = Math.max(0.4, Math.min(1.0, (l.packetRateHz || 1.0) / 1.2));
+      const zGate = Math.max(0.18, Math.min(1.0, ((l.motionZScore || 0) - 0.7) / 1.1));
+      let raw = 0;
       if (mode === "attenuation") {
-        y[i] = Math.max(0, l.attenuationDB);
+        raw = Math.max(0, l.attenuationDB);
       } else if (mode === "variance") {
-        y[i] = Math.max(0, Math.sqrt(l.rollingVariance));
+        raw = Math.max(0, Math.sqrt(l.rollingVariance));
       } else {
-        y[i] = 0.55 * Math.max(0, l.attenuationDB) + 0.45 * Math.max(0, Math.sqrt(l.rollingVariance) * 1.4);
+        raw = 0.55 * Math.max(0, l.attenuationDB) + 0.45 * Math.max(0, Math.sqrt(l.rollingVariance) * 1.4);
       }
+      y[i] = raw * conf * zGate;
     }
 
     const values = new Array(m);

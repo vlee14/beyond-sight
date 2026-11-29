@@ -123,16 +123,17 @@ impl RTISolver {
             self.cache_key = key;
         }
 
-        // 1. Measurement vector weighted by packet-rate confidence
+        // 1. Measurement vector weighted by packet-rate confidence & soft noise-floor Z-gate
         let mut y = vec![0.0; n];
         for (i, l) in ordered.iter().enumerate() {
             let conf = (l.packet_rate_hz / 1.2).clamp(0.4, 1.0);
+            let z_gate = ((l.motion_z_score - 0.7) / 1.1).clamp(0.18, 1.0);
             let raw = match mode {
                 "attenuation" => l.attenuation_db.max(0.0),
                 "variance" => l.rolling_variance.sqrt().max(0.0),
                 _ => 0.55 * l.attenuation_db.max(0.0) + 0.45 * (l.rolling_variance.sqrt() * 1.4).max(0.0),
             };
-            y[i] = if raw.is_finite() { raw * conf } else { 0.0 };
+            y[i] = if raw.is_finite() { raw * conf * z_gate } else { 0.0 };
         }
 
         let mut raw_values = vec![0.0; m];

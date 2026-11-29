@@ -1,15 +1,74 @@
 import Foundation
 
-/// Processes raw per-emitter RF RSSI streams into 3-sample median-filtered baselines,
-/// attenuation shadows, short-window variance (VRTI), and normalized motion Z-scores
-/// calibrated for real 2.4 GHz BLE channel-37/38/39 hopping noise.
+/// Processes raw per-emitter RF RSSI streams through a 4-stage cleanup pipeline:
+///   1. Zero-latency 120ms BLE ch 37/38/39 burst diversity combining
+///   2. 5-sample Hampel MAD outlier rejection (2.2*MAD)
+///   3. Adaptive 1D Kalman smoothing (tight on stationary ripple, fast on body shadowing)
+///   4. Huber-Winsorized rolling variance + STA/LTA Z-score normalization
 public final class RFLinkProcessor {
     private struct LinkBuffer {
+        var burstStartTs: TimeInterval = -.infinity
+        var burstValues: [Double] = []
         var rawTriplet: [Double] = []
+        var kfX: Double
+        var kfP: Double = 4.0
+        var kfTs: TimeInterval = 0
+        var kfInit: Bool = false
+        var prevKfX: Double
+        var prevKfP: Double = 4.0
+        var prevKfTs: TimeInterval = 0
+        var prevKfInit: Bool = false
         var samples: [(timestamp: TimeInterval, rssi: Double)] = []
         var baselineMean: Double
         var baselineVariance: Double
         var isBaselineLocked: Bool = false
+
+        init(baselineMean: Double, baselineVariance: Double, isBaselineLocked: Bool) {
+            self.kfX = baselineMean
+            self.prevKfX = baselineMean
+            self.baselineMean = baselineMean
+            self.baselineVariance = max(1.2, baselineVariance)
+            self.isBaselineLocked = isBaselineLocked
+        }
+
+        func combineBurst() -> Double {
+            guard !burstValues.isEmpty else { return baselineMean }
+            if burstValues.count == 1 { return burstValues[0] }
+            let sorted = burstValues.sorted()
+            if sorted.count == 2 {
+                return 0.65 * sorted[1] + 0.35 * sorted[0]
+            }
+            let start = sorted.count / 2
+            let slice = sorted[start...]
+            return slice.reduce(0.0, +) / Double(slice.count)
+        }
+
+        mutating func applyKalman(cleaned: Double, timestamp: TimeInterval, fromPrev: Bool) -> Double {
+            let initFlag = fromPrev ? prevKfInit : kfInit
+            let x0 = fromPrev ? prevKfX : kfX
+            let p0 = fromPrev ? prevKfP : kfP
+            let ts0 = fromPrev ? prevKfTs : kfTs
+
+            if !initFlag {
+                kfX = cleaned
+                kfP = 4.0
+                kfTs = timestamp
+                kfInit = true
+                return cleaned
+            }
+
+            let dt = max(0.05, min(2.0, timestamp - ts0))
+            let innov = cleaned - x0
+            let qRate = abs(innov) < 3.5 ? 1.8 : 6.5
+            let pPred = p0 + qRate * dt
+            let k = pPred / (pPred + 4.5)
+            let xNew = x0 + k * innov
+            kfX = xNew
+            kfP = (1.0 - k) * pPred
+            kfTs = timestamp
+            kfInit = true
+            return xNew
+        }
     }
 
     private var buffers: [String: LinkBuffer] = [:]
@@ -84,17 +143,16 @@ public final class RFLinkProcessor {
                 buffers[item.emitterID] = existing
             } else {
                 buffers[item.emitterID] = LinkBuffer(
-                    samples: [],
                     baselineMean: item.baselineMean,
-                    baselineVariance: max(0.35, item.baselineVariance),
+                    baselineVariance: max(1.2, item.baselineVariance),
                     isBaselineLocked: item.isLocked
                 )
             }
         }
     }
 
-    /// Ingests a new RSSI reading for an emitter; applies a 3-packet median filter to suppress
-    /// single-channel BLE 37/38/39 deep fades while preserving genuine human body shadowing.
+    /// Ingests a new RSSI reading through 120ms burst diversity combining, 5-sample Hampel MAD
+    /// outlier rejection, and adaptive 1D Kalman smoothing.
     public func ingest(
         emitterID: String,
         rssi: Double,
@@ -104,11 +162,41 @@ public final class RFLinkProcessor {
         guard rssi > -115.0 && rssi < 0.0 else { return }
 
         if var buf = buffers[emitterID] {
+            let sameBurst = (timestamp - buf.burstStartTs) >= 0.0
+                && (timestamp - buf.burstStartTs) <= 0.12
+                && !buf.burstValues.isEmpty
+                && !buf.samples.isEmpty
+
+            if sameBurst {
+                if buf.burstValues.count < 6 {
+                    buf.burstValues.append(rssi)
+                }
+                let combined = buf.combineBurst()
+                if buf.rawTriplet.isEmpty {
+                    buf.rawTriplet.append(combined)
+                } else {
+                    buf.rawTriplet[buf.rawTriplet.count - 1] = combined
+                }
+                let hampel = Self.hampelFilter(buf.rawTriplet, latest: combined)
+                let smooth = buf.applyKalman(cleaned: hampel, timestamp: timestamp, fromPrev: true)
+                buf.samples[buf.samples.count - 1] = (timestamp, smooth)
+                buffers[emitterID] = buf
+                return
+            }
+
+            buf.prevKfInit = buf.kfInit
+            buf.prevKfX = buf.kfX
+            buf.prevKfP = buf.kfP
+            buf.prevKfTs = buf.kfTs
+            buf.burstStartTs = timestamp
+            buf.burstValues = [rssi]
+
             buf.rawTriplet.append(rssi)
             if buf.rawTriplet.count > 5 {
                 buf.rawTriplet.removeFirst(buf.rawTriplet.count - 5)
             }
-            let filtered = Self.hampelFilter(buf.rawTriplet, latest: rssi)
+            let hampel = Self.hampelFilter(buf.rawTriplet, latest: rssi)
+            let filtered = buf.applyKalman(cleaned: hampel, timestamp: timestamp, fromPrev: false)
 
             buf.samples.append((timestamp, filtered))
             if buf.samples.count > maxHistoryPoints {
@@ -125,13 +213,17 @@ public final class RFLinkProcessor {
             }
             buffers[emitterID] = buf
         } else {
-            buffers[emitterID] = LinkBuffer(
-                rawTriplet: [rssi],
-                samples: [(timestamp, rssi)],
+            var buf = LinkBuffer(
                 baselineMean: rssi,
                 baselineVariance: 2.5,
                 isBaselineLocked: defaultBaselinesLocked
             )
+            buf.burstStartTs = timestamp
+            buf.burstValues = [rssi]
+            buf.rawTriplet = [rssi]
+            _ = buf.applyKalman(cleaned: rssi, timestamp: timestamp, fromPrev: false)
+            buf.samples = [(timestamp, rssi)]
+            buffers[emitterID] = buf
         }
     }
 
@@ -146,11 +238,11 @@ public final class RFLinkProcessor {
         guard window.count >= 3 else { return latest }
         let med = median(window)
         let devs = window.map { abs($0 - med) }
-        let mad = max(1.5, median(devs) * 1.4826)
-        if abs(latest - med) > 2.5 * mad {
+        let mad = max(1.2, median(devs) * 1.4826)
+        if abs(latest - med) > 2.2 * mad {
             return med
         }
-        return 0.6 * latest + 0.4 * med
+        return 0.55 * latest + 0.45 * med
     }
 
     /// Evaluates current RF link states for all positioned stationary anchors.
@@ -179,7 +271,11 @@ public final class RFLinkProcessor {
             let mean = windowValues.reduce(0, +) / Double(windowValues.count)
             let variance: Double
             if windowValues.count >= 2 {
-                let sq = windowValues.reduce(0.0) { $0 + ($1 - mean) * ($1 - mean) }
+                let clipDB = max(5.0, max(1.6, buf.baselineVariance.squareRoot()) * 3.0)
+                let sq = windowValues.reduce(0.0) { acc, r in
+                    let d = max(-clipDB, min(clipDB, r - mean))
+                    return acc + d * d
+                }
                 variance = sq / Double(windowValues.count - 1)
             } else {
                 variance = 0.0
