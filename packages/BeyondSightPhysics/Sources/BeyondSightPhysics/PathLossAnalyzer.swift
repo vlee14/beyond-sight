@@ -86,12 +86,13 @@ public enum PathLossAnalyzer {
                 s02 * (s01 * s12 - s11 * s02)
 
             if abs(det) > 1e-9 {
-                let d0 = b0 * (s11 * s22 - s12 * s12) - s01 * (b1 * s22 - s12 * b2) + s02 * (b1 * s12 - s11 * b2)
                 let d1 = s00 * (b1 * s22 - s12 * b2) - b0 * (s01 * s22 - s12 * s02) + s02 * (s01 * b2 - b1 * s02)
                 let d2 = s00 * (s11 * b2 - b1 * s12) - s01 * (s01 * b2 - b1 * s02) + b0 * (s01 * s12 - s11 * s02)
-                p0 = d0 / det
                 n = max(1.2, min(4.5, d1 / det))
                 lw = max(0.0, min(20.0, d2 / det))
+                // Recompute p0 consistently against the clamped slopes
+                let invCount = 1.0 / Double(rows.count)
+                p0 = (b0 - n * s01 - lw * s02) * invCount
             } else {
                 (p0, n) = fit2Param(rows: rows)
                 lw = 3.0

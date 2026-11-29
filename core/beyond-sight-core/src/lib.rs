@@ -10,11 +10,11 @@ use std::sync::Mutex;
 use crate::engine::CoreState;
 use crate::types::{FloorPlan, Point2D, WorkspaceSnapshot};
 
-#[cfg(feature = "uniffi-native")]
+#[cfg(all(feature = "uniffi-native", not(feature = "wasm")))]
 uniffi::setup_scaffolding!();
 
 /// Cross-platform thread-safe RF Physics Engine exported to Swift (iOS), Kotlin (Android), and WebAssembly (Web).
-#[cfg_attr(feature = "uniffi-native", derive(uniffi::Object))]
+#[cfg_attr(all(feature = "uniffi-native", not(feature = "wasm")), derive(uniffi::Object))]
 #[cfg_attr(feature = "wasm", wasm_bindgen::prelude::wasm_bindgen)]
 pub struct BeyondSightEngine {
     state: Mutex<CoreState>,
@@ -28,6 +28,10 @@ impl Default for BeyondSightEngine {
 
 // Core native implementation (shared by UniFFI, WASM, and Rust unit tests)
 impl BeyondSightEngine {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, CoreState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn create() -> Self {
         Self {
             state: Mutex::new(CoreState::default()),
@@ -42,23 +46,16 @@ impl BeyondSightEngine {
         let Ok(plan) = serde_json::from_str::<FloorPlan>(json) else {
             return false;
         };
-        if let Ok(mut st) = self.state.lock() {
-            st.set_floor_plan(plan);
-            return true;
-        }
-        false
+        self.lock_state().set_floor_plan(plan);
+        true
     }
 
     pub fn set_receiver_pos(&self, x: f64, y: f64) {
-        if let Ok(mut st) = self.state.lock() {
-            st.set_receiver_position(Point2D::new(x, y));
-        }
+        self.lock_state().set_receiver_position(Point2D::new(x, y));
     }
 
     pub fn set_tuning(&self, use_median3: bool, min_rssi: f64, noise_floor_db: f64) {
-        if let Ok(mut st) = self.state.lock() {
-            st.configure(use_median3, min_rssi, noise_floor_db);
-        }
+        self.lock_state().configure(use_median3, min_rssi, noise_floor_db);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -75,82 +72,66 @@ impl BeyondSightEngine {
         phone_stationary: bool,
     ) -> String {
         let tx = if has_tx_power { Some(tx_power) } else { None };
-        if let Ok(mut st) = self.state.lock() {
-            if let Some(upd) = st.ingest_sample(
-                emitter_id,
-                name,
-                vendor,
-                kind,
-                rssi,
-                tx,
-                timestamp,
-                phone_stationary,
-            ) {
-                return serde_json::to_string(&upd).unwrap_or_default();
-            }
+        let mut st = self.lock_state();
+        if let Some(upd) = st.ingest_sample(
+            emitter_id,
+            name,
+            vendor,
+            kind,
+            rssi,
+            tx,
+            timestamp,
+            phone_stationary,
+        ) {
+            return serde_json::to_string(&upd).unwrap_or_default();
         }
         String::new()
     }
 
     pub fn pin(&self, emitter_id: &str, x: f64, y: f64) {
-        if let Ok(mut st) = self.state.lock() {
-            st.pin_emitter(emitter_id, x, y);
-        }
+        self.lock_state().pin_emitter(emitter_id, x, y);
     }
 
     pub fn toggle_anchor_flag(&self, emitter_id: &str) {
-        if let Ok(mut st) = self.state.lock() {
-            st.toggle_anchor(emitter_id);
-        }
+        self.lock_state().toggle_anchor(emitter_id);
     }
 
     pub fn lock(&self) {
-        if let Ok(mut st) = self.state.lock() {
-            st.lock_baselines();
-        }
+        self.lock_state().lock_baselines();
     }
 
     pub fn unlock(&self) {
-        if let Ok(mut st) = self.state.lock() {
-            st.unlock_baselines();
-        }
+        self.lock_state().unlock_baselines();
     }
 
     pub fn tick_json(&self, mode: &str, timestamp: f64, phone_stationary: bool) -> String {
-        if let Ok(mut st) = self.state.lock() {
-            let payload = st.tick_rti(mode, timestamp, phone_stationary);
-            return serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
-        }
-        "{}".to_string()
+        let mut st = self.lock_state();
+        let payload = st.tick_rti(mode, timestamp, phone_stationary);
+        serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string())
     }
 
     pub fn export_json(&self) -> String {
-        if let Ok(st) = self.state.lock() {
-            return serde_json::to_string(&st.export_snapshot()).unwrap_or_else(|_| "{}".to_string());
-        }
-        "{}".to_string()
+        let st = self.lock_state();
+        serde_json::to_string(&st.export_snapshot()).unwrap_or_else(|_| "{}".to_string())
     }
 
     pub fn import_json(&self, json: &str) -> bool {
         let Ok(snap) = serde_json::from_str::<WorkspaceSnapshot>(json) else {
             return false;
         };
-        if let Ok(mut st) = self.state.lock() {
-            st.import_snapshot(snap);
-            return true;
-        }
-        false
+        self.lock_state().import_snapshot(snap);
+        true
     }
 }
 
 // MARK: - UniFFI Export (Swift iOS + Kotlin Android)
-#[cfg(feature = "uniffi-native")]
+#[cfg(all(feature = "uniffi-native", not(feature = "wasm")))]
 #[uniffi::export]
 pub fn beyond_sight_core_version() -> String {
     BeyondSightEngine::version_string()
 }
 
-#[cfg(feature = "uniffi-native")]
+#[cfg(all(feature = "uniffi-native", not(feature = "wasm")))]
 #[uniffi::export]
 impl BeyondSightEngine {
     #[uniffi::constructor]
@@ -372,5 +353,46 @@ mod tests {
         let saved = eng.export_json();
         let eng2 = BeyondSightEngine::create();
         assert!(eng2.import_json(&saved));
+
+        // Verify duplicate timestamp solve is idempotent (doesn't corrupt Kalman/temporal state)
+        let dup_json = eng.tick_json("fused", 5.0, true);
+        let dup_payload: LiveFramePayload = serde_json::from_str(&dup_json).unwrap();
+        assert!((dup_payload.rti_frame.max_intensity - payload.rti_frame.max_intensity).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_pinned_anchors_and_nan_safety() {
+        let eng = BeyondSightEngine::create();
+        // NaN / Inf inputs must never panic or poison state
+        eng.set_receiver_pos(f64::NAN, f64::INFINITY);
+        eng.set_receiver_pos(1.0, 1.0);
+        eng.ingest("p1".into(), "Pinned Lamp".into(), "Hue".into(), "Smart Light".into(), -60.0, -59.0, true, 0.0, true);
+        eng.pin("p1", 3.5, 2.5);
+        eng.pin("p1", f64::NAN, 9.0);
+        eng.lock();
+
+        // Simulate strong volatility for 15s near pinned anchor; it must stay pinned & locked
+        for step in 1..40 {
+            let t = step as f64 * 0.5;
+            let rssi = if step % 2 == 0 { -55.0 } else { -78.0 };
+            eng.ingest("p1".into(), "Pinned Lamp".into(), "Hue".into(), "Smart Light".into(), rssi, -59.0, true, t, true);
+        }
+
+        // Re-setting floorplan must not overwrite pinned emitter position
+        let plan = FloorPlan::default();
+        assert!(eng.set_floor_plan_str(&serde_json::to_string(&plan).unwrap()));
+        let snap: WorkspaceSnapshot = serde_json::from_str(&eng.export_json()).unwrap();
+        let p1 = snap.emitters.iter().find(|e| e.id == "p1").unwrap();
+        assert_eq!(p1.mobility, "Stationary");
+        let pos = p1.position.unwrap();
+        assert!((pos.x - 3.5).abs() < 1e-6 && (pos.y - 2.5).abs() < 1e-6);
+
+        // Small max_voxels must terminate safely
+        let g = crate::geometry::build_voxel_grid(
+            crate::types::FloorBounds { min_x: -5.0, max_x: 5.0, min_y: -5.0, max_y: 5.0 },
+            0.3,
+            4,
+        );
+        assert!(g.centers.len() >= 16);
     }
 }

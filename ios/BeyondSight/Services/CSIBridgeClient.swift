@@ -13,10 +13,14 @@ final class CSIBridgeClient: ObservableObject {
 
     private var webSocketTask: URLSessionWebSocketTask?
     private let session = URLSession(configuration: .default)
-    private let decoder = JSONDecoder()
+    private let stateQueue = DispatchQueue(label: "com.beyondsight.csi", qos: .utility)
+
+    deinit {
+        webSocketTask?.cancel(with: .goingAway, reason: nil)
+        session.finishTasksAndInvalidate()
+    }
 
     func connect(urlString: String) {
-        disconnect()
         guard let url = URL(string: urlString), url.scheme == "ws" || url.scheme == "wss" else {
             DispatchQueue.main.async {
                 self.statusMessage = "Invalid WebSocket URL"
@@ -24,56 +28,81 @@ final class CSIBridgeClient: ObservableObject {
             return
         }
 
-        let task = session.webSocketTask(with: url)
-        self.webSocketTask = task
-        DispatchQueue.main.async {
-            self.statusMessage = "Connecting…"
+        stateQueue.async { [weak self] in
+            guard let self else { return }
+            self.webSocketTask?.cancel(with: .goingAway, reason: nil)
+            let task = self.session.webSocketTask(with: url)
+            self.webSocketTask = task
+            DispatchQueue.main.async {
+                self.isConnected = false
+                self.statusMessage = "Connecting…"
+            }
+            task.resume()
+            task.sendPing { [weak self, weak task] error in
+                self?.stateQueue.async {
+                    guard let self, let task, self.webSocketTask === task else { return }
+                    if let error {
+                        DispatchQueue.main.async {
+                            self.isConnected = false
+                            self.statusMessage = "Bridge error: \(error.localizedDescription)"
+                        }
+                    } else {
+                        DispatchQueue.main.async {
+                            self.isConnected = true
+                            self.statusMessage = "Listening on \(url.host ?? urlString)"
+                        }
+                    }
+                }
+            }
+            self.receiveNext(task: task)
         }
-        task.resume()
-        DispatchQueue.main.async {
-            self.isConnected = true
-            self.statusMessage = "Listening on \(url.host ?? urlString)"
-        }
-        receiveNext()
     }
 
     func disconnect() {
-        webSocketTask?.cancel(with: .goingAway, reason: nil)
-        webSocketTask = nil
-        DispatchQueue.main.async {
-            self.isConnected = false
-            self.statusMessage = "Disconnected"
+        stateQueue.async { [weak self] in
+            guard let self else { return }
+            self.webSocketTask?.cancel(with: .goingAway, reason: nil)
+            self.webSocketTask = nil
+            DispatchQueue.main.async {
+                self.isConnected = false
+                self.statusMessage = "Disconnected"
+            }
         }
     }
 
-    private func receiveNext() {
-        webSocketTask?.receive { [weak self] result in
-            guard let self else { return }
-            switch result {
-            case .success(let message):
-                var payloadData: Data?
-                switch message {
-                case .string(let text):
-                    payloadData = text.data(using: .utf8)
-                case .data(let data):
-                    payloadData = data
-                @unknown default:
-                    break
-                }
-
-                if let data = payloadData, let packet = try? self.decoder.decode(CSIPacket.self, from: data) {
-                    DispatchQueue.main.async {
-                        self.receivedPacketCount += 1
-                        self.lastSubcarrierAmplitudes = packet.amplitudes
-                        self.onPacket?(packet)
+    private func receiveNext(task: URLSessionWebSocketTask) {
+        task.receive { [weak self, weak task] result in
+            guard let self, let task else { return }
+            self.stateQueue.async {
+                guard self.webSocketTask === task else { return }
+                switch result {
+                case .success(let message):
+                    var payloadData: Data?
+                    switch message {
+                    case .string(let text):
+                        payloadData = text.data(using: .utf8)
+                    case .data(let data):
+                        payloadData = data
+                    @unknown default:
+                        break
                     }
-                }
-                self.receiveNext()
 
-            case .failure(let error):
-                DispatchQueue.main.async {
-                    self.isConnected = false
-                    self.statusMessage = "Bridge closed: \(error.localizedDescription)"
+                    if let data = payloadData, let packet = try? JSONDecoder().decode(CSIPacket.self, from: data) {
+                        DispatchQueue.main.async {
+                            self.isConnected = true
+                            self.receivedPacketCount += 1
+                            self.lastSubcarrierAmplitudes = packet.amplitudes
+                            self.onPacket?(packet)
+                        }
+                    }
+                    self.receiveNext(task: task)
+
+                case .failure(let error):
+                    self.webSocketTask = nil
+                    DispatchQueue.main.async {
+                        self.isConnected = false
+                        self.statusMessage = "Bridge closed: \(error.localizedDescription)"
+                    }
                 }
             }
         }

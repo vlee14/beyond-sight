@@ -5,6 +5,7 @@ import BeyondSightPhysics
 /// to the app's Documents directory so everything restores cleanly across launches.
 final class PersistenceService {
     private let workspaceURL: URL
+    private let ioQueue = DispatchQueue(label: "com.beyondsight.persistence", qos: .utility)
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
 
@@ -24,11 +25,15 @@ final class PersistenceService {
     }
 
     func save(_ snapshot: SavedWorkspaceSnapshot) {
-        do {
-            let data = try encoder.encode(snapshot)
-            try data.write(to: workspaceURL, options: .atomic)
-        } catch {
-            // Non-fatal persistence failure; keep live session running.
+        let url = workspaceURL
+        let enc = encoder
+        ioQueue.async {
+            do {
+                let data = try enc.encode(snapshot)
+                try data.write(to: url, options: .atomic)
+            } catch {
+                // Non-fatal persistence failure; keep live session running.
+            }
         }
     }
 
@@ -39,6 +44,9 @@ final class PersistenceService {
     }
 
     func clear() {
-        try? FileManager.default.removeItem(at: workspaceURL)
+        let url = workspaceURL
+        ioQueue.async {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 }

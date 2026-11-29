@@ -13,6 +13,7 @@ public final class RFLinkProcessor {
     }
 
     private var buffers: [String: LinkBuffer] = [:]
+    private var defaultBaselinesLocked: Bool = false
     public let varianceWindowSeconds: TimeInterval
     public let maxHistoryPoints: Int
     public let baselineAlpha: Double
@@ -29,10 +30,12 @@ public final class RFLinkProcessor {
 
     public func reset() {
         buffers.removeAll()
+        defaultBaselinesLocked = false
     }
 
     /// Locks all current EWMA baselines as the empty-room reference (for Attenuation RTI).
     public func lockBaselines() {
+        defaultBaselinesLocked = true
         for key in buffers.keys {
             buffers[key]?.isBaselineLocked = true
         }
@@ -40,6 +43,7 @@ public final class RFLinkProcessor {
 
     /// Unlocks baselines so they adapt slowly over time.
     public func unlockBaselines() {
+        defaultBaselinesLocked = false
         for key in buffers.keys {
             buffers[key]?.isBaselineLocked = false
         }
@@ -48,6 +52,7 @@ public final class RFLinkProcessor {
     /// Re-baselines a single emitter (e.g., after a moved phone/tablet settles in a new location).
     public func rebaseline(emitterID: String, toMean mean: Double, variance: Double = 1.5) {
         if var buf = buffers[emitterID] {
+            guard !buf.isBaselineLocked else { return }
             buf.baselineMean = mean
             buf.baselineVariance = max(0.5, variance)
             buffers[emitterID] = buf
@@ -70,6 +75,7 @@ public final class RFLinkProcessor {
 
     /// Restores previously saved baselines from disk.
     public func restoreBaselines(_ saved: [SavedLinkBaseline]) {
+        defaultBaselinesLocked = saved.contains(where: \.isLocked)
         for item in saved {
             if var existing = buffers[item.emitterID] {
                 existing.baselineMean = item.baselineMean
@@ -124,7 +130,7 @@ public final class RFLinkProcessor {
                 samples: [(timestamp, rssi)],
                 baselineMean: rssi,
                 baselineVariance: 2.5,
-                isBaselineLocked: false
+                isBaselineLocked: defaultBaselinesLocked
             )
         }
     }
@@ -156,8 +162,12 @@ public final class RFLinkProcessor {
     ) -> [RFLinkState] {
         var states: [RFLinkState] = []
 
+        let staleCutoff = now - 30.0
         for anchor in anchors {
-            guard let emitterPos = anchor.position, let buf = buffers[anchor.id], let latest = buf.samples.last else {
+            guard let emitterPos = anchor.position,
+                  let buf = buffers[anchor.id],
+                  let latest = buf.samples.last,
+                  latest.timestamp >= staleCutoff else {
                 continue
             }
 

@@ -17,6 +17,7 @@ final class LocalSyncServer: ObservableObject {
     var onClearLogs: (() -> Void)?
 
     private var listener: NWListener?
+    private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
     private let queue = DispatchQueue(label: "com.beyondsight.syncserver", qos: .utility)
     private let port: UInt16
 
@@ -24,51 +25,68 @@ final class LocalSyncServer: ObservableObject {
         self.port = port
     }
 
+    deinit {
+        listener?.cancel()
+    }
+
     func start() {
-        stop()
-        guard let nwPort = NWEndpoint.Port(rawValue: port) else { return }
-        do {
-            let params = NWParameters.tcp
-            params.allowLocalEndpointReuse = true
-            let listener = try NWListener(using: params, on: nwPort)
-            listener.service = NWListener.Service(name: "BeyondSight", type: "_beyondsight._tcp")
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.stopOnQueue()
+            guard let nwPort = NWEndpoint.Port(rawValue: self.port) else { return }
+            do {
+                let params = NWParameters.tcp
+                params.allowLocalEndpointReuse = true
+                let newListener = try NWListener(using: params, on: nwPort)
+                newListener.service = NWListener.Service(name: "BeyondSight", type: "_beyondsight._tcp")
 
-            listener.stateUpdateHandler = { [weak self] state in
-                guard let self else { return }
-                switch state {
-                case .ready:
-                    let ip = Self.wifiIPv4Address() ?? "iphone.local"
-                    DispatchQueue.main.async {
-                        self.isRunning = true
-                        self.serverURL = "http://\(ip):\(self.port)"
+                newListener.stateUpdateHandler = { [weak self, weak newListener] state in
+                    guard let self, let newListener, self.listener === newListener else { return }
+                    switch state {
+                    case .ready:
+                        let ip = Self.wifiIPv4Address() ?? "iphone.local"
+                        DispatchQueue.main.async {
+                            self.isRunning = true
+                            self.serverURL = "http://\(ip):\(self.port)"
+                        }
+                    case .failed, .cancelled:
+                        DispatchQueue.main.async {
+                            self.isRunning = false
+                            self.serverURL = "Stopped"
+                        }
+                    default:
+                        break
                     }
-                case .failed, .cancelled:
-                    DispatchQueue.main.async {
-                        self.isRunning = false
-                        self.serverURL = "Stopped"
-                    }
-                default:
-                    break
                 }
-            }
 
-            listener.newConnectionHandler = { [weak self] conn in
-                self?.handleConnection(conn)
-            }
+                newListener.newConnectionHandler = { [weak self] conn in
+                    self?.handleConnection(conn)
+                }
 
-            listener.start(queue: queue)
-            self.listener = listener
-        } catch {
-            DispatchQueue.main.async {
-                self.isRunning = false
-                self.serverURL = "Error: \(error.localizedDescription)"
+                self.listener = newListener
+                newListener.start(queue: self.queue)
+            } catch {
+                DispatchQueue.main.async {
+                    self.isRunning = false
+                    self.serverURL = "Error: \(error.localizedDescription)"
+                }
             }
         }
     }
 
     func stop() {
+        queue.async { [weak self] in
+            self?.stopOnQueue()
+        }
+    }
+
+    private func stopOnQueue() {
         listener?.cancel()
         listener = nil
+        for conn in activeConnections.values {
+            conn.cancel()
+        }
+        activeConnections.removeAll()
         DispatchQueue.main.async {
             self.isRunning = false
             self.serverURL = "Stopped"
@@ -76,37 +94,99 @@ final class LocalSyncServer: ObservableObject {
     }
 
     private func handleConnection(_ connection: NWConnection) {
+        let connID = ObjectIdentifier(connection)
+        activeConnections[connID] = connection
+        connection.stateUpdateHandler = { [weak self] state in
+            if case .cancelled = state {
+                self?.activeConnections.removeValue(forKey: connID)
+            } else if case .failed = state {
+                self?.activeConnections.removeValue(forKey: connID)
+            }
+        }
         connection.start(queue: queue)
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 16384) { [weak self] data, _, _, _ in
+
+        // Read timeout so stalled clients or port scanners cannot leak connections
+        let timeoutWork = DispatchWorkItem { [weak self, weak connection] in
+            guard let connection else { return }
+            connection.cancel()
+            self?.activeConnections.removeValue(forKey: connID)
+        }
+        queue.asyncAfter(deadline: .now() + 5.0, execute: timeoutWork)
+
+        receiveHeaders(connection: connection, buffer: Data(), timeoutWork: timeoutWork)
+    }
+
+    private func receiveHeaders(connection: NWConnection, buffer: Data, timeoutWork: DispatchWorkItem) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, isComplete, error in
             guard let self else {
+                timeoutWork.cancel()
                 connection.cancel()
                 return
             }
-            let reqText = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-            let firstLine = reqText.split(separator: "\r\n").first ?? ""
+            if error != nil {
+                timeoutWork.cancel()
+                connection.cancel()
+                return
+            }
+            var accumulated = buffer
+            if let chunk = data, !chunk.isEmpty {
+                accumulated.append(chunk)
+            }
+            let headerEnd = Data("\r\n\r\n".utf8)
+            let hasCompleteHeaders = accumulated.range(of: headerEnd) != nil
+            if !hasCompleteHeaders && !isComplete && accumulated.count < 16384 {
+                self.receiveHeaders(connection: connection, buffer: accumulated, timeoutWork: timeoutWork)
+                return
+            }
+            timeoutWork.cancel()
+            guard !accumulated.isEmpty, let reqText = String(data: accumulated, encoding: .utf8) else {
+                connection.cancel()
+                return
+            }
+
+            let firstLine = reqText.split(separator: "\r\n", maxSplits: 1).first ?? ""
             let parts = firstLine.split(separator: " ")
-            let method = parts.count >= 1 ? String(parts[0]) : "GET"
-            let path = parts.count >= 2 ? String(parts[1]) : "/"
+            guard parts.count >= 2 else {
+                connection.cancel()
+                return
+            }
+            let method = String(parts[0])
+            let rawPath = String(parts[1])
+            let path = rawPath.split(separator: "?", maxSplits: 1).first.map(String.init) ?? "/"
+
+            if method == "OPTIONS" {
+                let preflight =
+                    "HTTP/1.1 204 No Content\r\n" +
+                    "Access-Control-Allow-Origin: *\r\n" +
+                    "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" +
+                    "Access-Control-Allow-Headers: Content-Type\r\n" +
+                    "Content-Length: 0\r\n" +
+                    "Connection: close\r\n\r\n"
+                connection.send(content: Data(preflight.utf8), completion: .contentProcessed { _ in
+                    connection.cancel()
+                })
+                return
+            }
 
             let (statusCode, contentType, body): (String, String, Data)
-            if path.hasPrefix("/live") {
+            if path == "/live" && method == "GET" {
                 statusCode = "200 OK"
                 contentType = "application/json; charset=utf-8"
                 body = self.liveProvider?() ?? self.snapshotProvider?() ?? Data("{}".utf8)
-            } else if path.hasPrefix("/snapshot") {
+            } else if path == "/snapshot" && method == "GET" {
                 statusCode = "200 OK"
                 contentType = "application/json; charset=utf-8"
                 body = self.snapshotProvider?() ?? Data("{}".utf8)
-            } else if path.hasPrefix("/logs") {
+            } else if path == "/logs" && method == "GET" {
                 statusCode = "200 OK"
                 contentType = "application/x-ndjson; charset=utf-8"
                 body = self.logsProvider?() ?? Data()
-            } else if path.hasPrefix("/clear") && (method == "POST" || method == "GET") {
+            } else if path == "/clear" && method == "POST" {
                 self.onClearLogs?()
                 statusCode = "200 OK"
                 contentType = "application/json; charset=utf-8"
                 body = Data("{\"cleared\":true}\n".utf8)
-            } else if path == "/" || path.hasPrefix("/status") {
+            } else if (path == "/" || path == "/status") && method == "GET" {
                 statusCode = "200 OK"
                 contentType = "application/json; charset=utf-8"
                 body = self.statusProvider?() ?? Data("{\"ok\":true}\n".utf8)

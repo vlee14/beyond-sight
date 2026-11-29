@@ -56,19 +56,25 @@ pub fn floor_bounds(plan: &FloorPlan, padding: f64) -> FloorBounds {
     let mut max_y = f64::NEG_INFINITY;
 
     for w in &plan.walls {
-        min_x = min_x.min(w.start.x).min(w.end.x);
-        max_x = max_x.max(w.start.x).max(w.end.x);
-        min_y = min_y.min(w.start.y).min(w.end.y);
-        max_y = max_y.max(w.start.y).max(w.end.y);
+        for p in [w.start, w.end] {
+            if p.x.is_finite() && p.y.is_finite() {
+                min_x = min_x.min(p.x);
+                max_x = max_x.max(p.x);
+                min_y = min_y.min(p.y);
+                max_y = max_y.max(p.y);
+            }
+        }
     }
     for o in &plan.objects {
-        min_x = min_x.min(o.center.x);
-        max_x = max_x.max(o.center.x);
-        min_y = min_y.min(o.center.y);
-        max_y = max_y.max(o.center.y);
+        if o.center.x.is_finite() && o.center.y.is_finite() {
+            min_x = min_x.min(o.center.x);
+            max_x = max_x.max(o.center.x);
+            min_y = min_y.min(o.center.y);
+            max_y = max_y.max(o.center.y);
+        }
     }
 
-    if !min_x.is_finite() {
+    if !min_x.is_finite() || !max_x.is_finite() || !min_y.is_finite() || !max_y.is_finite() {
         return FloorBounds {
             min_x: -3.0,
             max_x: 3.0,
@@ -77,30 +83,48 @@ pub fn floor_bounds(plan: &FloorPlan, padding: f64) -> FloorBounds {
         };
     }
 
+    let pad = if padding.is_finite() { padding.max(0.0) } else { 0.0 };
     FloorBounds {
-        min_x: min_x - padding,
-        max_x: max_x + padding,
-        min_y: min_y - padding,
-        max_y: max_y + padding,
+        min_x: min_x - pad,
+        max_x: max_x + pad,
+        min_y: min_y - pad,
+        max_y: max_y + pad,
     }
 }
 
 pub fn build_voxel_grid(bounds: FloorBounds, cell_size: f64, max_voxels: usize) -> VoxelGrid {
-    let mut resolved = cell_size.max(0.15);
-    let mut cols = (bounds.width() / resolved).ceil().max(4.0) as usize;
-    let mut rows = (bounds.height() / resolved).ceil().max(4.0) as usize;
-    while cols * rows > max_voxels {
+    let safe_bounds = if bounds.min_x.is_finite()
+        && bounds.max_x.is_finite()
+        && bounds.min_y.is_finite()
+        && bounds.max_y.is_finite()
+    {
+        bounds
+    } else {
+        FloorBounds {
+            min_x: -3.0,
+            max_x: 3.0,
+            min_y: -3.0,
+            max_y: 3.0,
+        }
+    };
+    let max_v = max_voxels.max(16);
+    let w = safe_bounds.width().min(500.0);
+    let h = safe_bounds.height().min(500.0);
+    let mut resolved = if cell_size.is_finite() { cell_size.max(0.15) } else { 0.35 };
+    let mut cols = (w / resolved).ceil().clamp(4.0, max_v as f64) as usize;
+    let mut rows = (h / resolved).ceil().clamp(4.0, max_v as f64) as usize;
+    while cols.saturating_mul(rows) > max_v && (cols > 4 || rows > 4) {
         resolved *= 1.12;
-        cols = (bounds.width() / resolved).ceil().max(4.0) as usize;
-        rows = (bounds.height() / resolved).ceil().max(4.0) as usize;
+        cols = (w / resolved).ceil().clamp(4.0, max_v as f64) as usize;
+        rows = (h / resolved).ceil().clamp(4.0, max_v as f64) as usize;
     }
 
-    let mut centers = Vec::with_capacity(cols * rows);
+    let mut centers = Vec::with_capacity(cols.saturating_mul(rows));
     for r in 0..rows {
         for c in 0..cols {
             centers.push(Point2D::new(
-                bounds.min_x + (c as f64 + 0.5) * resolved,
-                bounds.min_y + (r as f64 + 0.5) * resolved,
+                safe_bounds.min_x + (c as f64 + 0.5) * resolved,
+                safe_bounds.min_y + (r as f64 + 0.5) * resolved,
             ));
         }
     }
@@ -109,7 +133,7 @@ pub fn build_voxel_grid(bounds: FloorBounds, cell_size: f64, max_voxels: usize) 
         columns: cols,
         rows,
         cell_size: resolved,
-        origin: Point2D::new(bounds.min_x, bounds.min_y),
+        origin: Point2D::new(safe_bounds.min_x, safe_bounds.min_y),
         centers,
     }
 }

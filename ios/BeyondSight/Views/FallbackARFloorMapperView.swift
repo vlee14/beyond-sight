@@ -32,16 +32,28 @@ struct FallbackARFloorMapperView: UIViewRepresentable {
     func updateUIView(_ uiView: ARSCNView, context: Context) {
         if !isRunning {
             uiView.session.pause()
+            context.coordinator.isSessionRunning = false
+        } else if !context.coordinator.isSessionRunning {
+            let config = ARWorldTrackingConfiguration()
+            config.planeDetection = [.horizontal, .vertical]
+            if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
+                config.sceneReconstruction = .mesh
+            }
+            uiView.session.run(config)
+            context.coordinator.isSessionRunning = true
         }
     }
 
     static func dismantleUIView(_ uiView: ARSCNView, coordinator: Coordinator) {
         uiView.session.pause()
+        uiView.session.delegate = nil
+        coordinator.isSessionRunning = false
     }
 
     final class Coordinator: NSObject {
         let poseTracker: ARPoseTracker
         weak var arView: ARSCNView?
+        var isSessionRunning: Bool = true
 
         init(poseTracker: ARPoseTracker) {
             self.poseTracker = poseTracker

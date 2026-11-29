@@ -21,6 +21,8 @@ pub struct CoreState {
     pub min_anchor_rssi: f64,
     pub max_anchors: usize,
     last_loc_ts: f64,
+    last_prune_ts: f64,
+    cached_grid: Option<(FloorBounds, crate::types::VoxelGrid)>,
 }
 
 impl Default for CoreState {
@@ -36,6 +38,8 @@ impl Default for CoreState {
             min_anchor_rssi: -78.0,
             max_anchors: 10,
             last_loc_ts: 0.0,
+            last_prune_ts: 0.0,
+            cached_grid: None,
         }
     }
 }
@@ -43,18 +47,25 @@ impl Default for CoreState {
 impl CoreState {
     pub fn set_floor_plan(&mut self, plan: FloorPlan) {
         self.floor_plan = plan;
+        self.cached_grid = None;
         self.rti_solver.invalidate();
-        self.recompute_localizations(true);
+        self.recompute_localizations();
     }
 
     pub fn set_receiver_position(&mut self, pos: Point2D) {
-        self.receiver_position = pos;
+        if pos.x.is_finite() && pos.y.is_finite() {
+            self.receiver_position = pos;
+        }
     }
 
     pub fn configure(&mut self, use_median3: bool, min_rssi: f64, noise_floor_db: f64) {
         self.link_processor.use_median3 = use_median3;
-        self.link_processor.noise_floor_db = noise_floor_db.clamp(0.5, 6.0);
-        self.min_anchor_rssi = min_rssi;
+        if noise_floor_db.is_finite() {
+            self.link_processor.noise_floor_db = noise_floor_db.clamp(0.5, 6.0);
+        }
+        if min_rssi.is_finite() {
+            self.min_anchor_rssi = min_rssi;
+        }
         self.rti_solver.invalidate();
     }
 
@@ -70,19 +81,22 @@ impl CoreState {
         timestamp: f64,
         phone_stationary: bool,
     ) -> Option<ArrangementUpdate> {
-        if !(rssi > -115.0 && rssi < 0.0) {
+        if !(rssi > -115.0 && rssi < 0.0) || !timestamp.is_finite() {
             return None;
         }
 
-        let tx = tx_power.unwrap_or(-59.0);
-        let init_pos = initial_radial_estimate(&emitter_id, rssi, tx, self.receiver_position);
+        let tx = tx_power.filter(|v| v.is_finite()).unwrap_or(-59.0);
         let likely_stationary = matches!(
             kind.as_str(),
             "Smart Light" | "Smart Speaker" | "Smart TV" | "IoT Plug / Hub" | "Router / Mesh" | "Wi-Fi AP" | "ESP32-S3 CSI"
         );
+        let rx_pos = self.receiver_position;
 
         let emitter = self.emitters.entry(emitter_id.clone()).or_insert_with(|| {
-            self.arrangement_tracker.seed_baseline(&emitter_id, rssi);
+            let init_pos = initial_radial_estimate(&emitter_id, rssi, tx, rx_pos);
+            if phone_stationary {
+                self.arrangement_tracker.seed_baseline(&emitter_id, rssi);
+            }
             RFEmitter {
                 id: emitter_id.clone(),
                 name: name.clone(),
@@ -108,13 +122,17 @@ impl CoreState {
             emitter.name = name;
         }
 
-        let update = self.arrangement_tracker.observe(
-            emitter,
-            rssi,
-            self.receiver_position,
-            timestamp,
-            phone_stationary,
-        );
+        let update = if emitter.is_user_locked {
+            None
+        } else {
+            self.arrangement_tracker.observe(
+                emitter,
+                rssi,
+                rx_pos,
+                timestamp,
+                phone_stationary,
+            )
+        };
 
         if let Some(ref upd) = update {
             emitter.mobility = upd.mobility.clone();
@@ -143,7 +161,7 @@ impl CoreState {
                 timestamp,
                 rssi,
                 receiver_position: self.receiver_position,
-                tx_power_hint: tx_power,
+                tx_power_hint: tx_power.filter(|v| v.is_finite()),
             });
             if entry.len() > 120 {
                 let drop_n = entry.len() - 120;
@@ -153,13 +171,21 @@ impl CoreState {
 
         if (timestamp - self.last_loc_ts).abs() >= 1.5 {
             self.last_loc_ts = timestamp;
-            self.recompute_localizations(false);
+            self.recompute_localizations();
+        }
+
+        if (timestamp - self.last_prune_ts).abs() >= 30.0 {
+            self.last_prune_ts = timestamp;
+            self.prune_stale(timestamp, 300.0);
         }
 
         update
     }
 
     pub fn pin_emitter(&mut self, emitter_id: &str, x: f64, y: f64) {
+        if !(x.is_finite() && y.is_finite()) {
+            return;
+        }
         if let Some(em) = self.emitters.get_mut(emitter_id) {
             em.position = Some(Point2D::new(x, y));
             em.position_uncertainty_meters = 0.25;
@@ -228,10 +254,11 @@ impl CoreState {
                 .evaluate_links(&anchors, self.receiver_position, &self.floor_plan, now);
 
         let bounds = self.effective_bounds(&anchors);
-        let grid = build_voxel_grid(bounds, 0.35, 420);
+        let grid = self.cached_or_build_grid(bounds);
         let rti_frame = if phone_stationary {
             self.rti_solver.solve(&links, grid, mode, now)
         } else {
+            self.rti_solver.reset_temporal_state();
             let m = grid.centers.len();
             RTIFrame {
                 timestamp: now,
@@ -270,8 +297,16 @@ impl CoreState {
 
     pub fn import_snapshot(&mut self, snap: WorkspaceSnapshot) {
         self.floor_plan = snap.floor_plan;
-        self.receiver_position = snap.receiver_position;
+        if snap.receiver_position.x.is_finite() && snap.receiver_position.y.is_finite() {
+            self.receiver_position = snap.receiver_position;
+        }
         self.emitters = snap.emitters.into_iter().map(|e| (e.id.clone(), e)).collect();
+        self.walk_samples.clear();
+        self.link_processor.reset();
+        self.arrangement_tracker.reset();
+        self.last_loc_ts = 0.0;
+        self.last_prune_ts = 0.0;
+        self.cached_grid = None;
         self.link_processor.restore_baselines(&snap.baselines);
         for b in &snap.baselines {
             self.arrangement_tracker.seed_baseline(&b.emitter_id, b.baseline_mean);
@@ -279,11 +314,36 @@ impl CoreState {
         self.rti_solver.invalidate();
     }
 
-    fn recompute_localizations(&mut self, force: bool) {
+    fn prune_stale(&mut self, now: f64, max_age: f64) {
+        self.emitters.retain(|_, em| {
+            em.is_user_locked || (now - em.last_seen_ts) <= max_age
+        });
+        let active_emitters = &self.emitters;
+        self.walk_samples.retain(|id, _| active_emitters.contains_key(id));
+        self.link_processor.prune_stale(now, max_age);
+        self.arrangement_tracker.prune_stale(now, max_age);
+    }
+
+    fn cached_or_build_grid(&mut self, bounds: FloorBounds) -> crate::types::VoxelGrid {
+        if let Some((cached_b, ref grid)) = self.cached_grid {
+            if (cached_b.min_x - bounds.min_x).abs() < 1e-3
+                && (cached_b.max_x - bounds.max_x).abs() < 1e-3
+                && (cached_b.min_y - bounds.min_y).abs() < 1e-3
+                && (cached_b.max_y - bounds.max_y).abs() < 1e-3
+            {
+                return grid.clone();
+            }
+        }
+        let grid = build_voxel_grid(bounds, 0.35, 420);
+        self.cached_grid = Some((bounds, grid.clone()));
+        grid
+    }
+
+    fn recompute_localizations(&mut self) {
         let ids: Vec<String> = self.emitters.keys().cloned().collect();
         for id in ids {
             let locked = self.emitters.get(&id).map_or(false, |e| e.is_user_locked);
-            if locked && !force {
+            if locked {
                 continue;
             }
             let Some(samples) = self.walk_samples.get(&id) else { continue };

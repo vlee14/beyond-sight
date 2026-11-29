@@ -6,9 +6,11 @@ import BeyondSightPhysics
 final class TelemetryLoggerService: ObservableObject {
     @Published private(set) var isRecording: Bool = true
     @Published private(set) var eventCount: Int = 0
-    @Published private(set) var lastEventSummary: String = "Recorder ready"
+    private(set) var lastEventSummary: String = "Recorder ready"
 
     private let queue = DispatchQueue(label: "com.beyondsight.telemetry", qos: .utility)
+    private var recordingEnabled: Bool = true
+    private var lastPublishedCountTs: TimeInterval = 0
     private var lines: [String] = []
     private let maxLines: Int = 6000
     private let encoder: JSONEncoder
@@ -20,6 +22,9 @@ final class TelemetryLoggerService: ObservableObject {
     }
 
     func setRecording(_ enabled: Bool) {
+        queue.async { [weak self] in
+            self?.recordingEnabled = enabled
+        }
         DispatchQueue.main.async {
             self.isRecording = enabled
         }
@@ -29,6 +34,7 @@ final class TelemetryLoggerService: ObservableObject {
         queue.async { [weak self] in
             guard let self else { return }
             self.lines.removeAll()
+            self.lastPublishedCountTs = 0
             DispatchQueue.main.async {
                 self.eventCount = 0
                 self.lastEventSummary = "Logs cleared"
@@ -163,20 +169,22 @@ final class TelemetryLoggerService: ObservableObject {
     }
 
     private func appendEncoded<T: Encodable>(_ value: T, summary: String) {
-        let shouldRecord = isRecording
-        guard shouldRecord else { return }
         queue.async { [weak self] in
-            guard let self else { return }
+            guard let self, self.recordingEnabled else { return }
             guard let data = try? self.encoder.encode(value),
                   let line = String(data: data, encoding: .utf8) else { return }
             self.lines.append(line)
             if self.lines.count > self.maxLines {
                 self.lines.removeFirst(self.lines.count - self.maxLines)
             }
-            let count = self.lines.count
-            DispatchQueue.main.async {
-                self.eventCount = count
-                self.lastEventSummary = summary
+            let now = Date().timeIntervalSinceReferenceDate
+            if now - self.lastPublishedCountTs >= 0.5 {
+                self.lastPublishedCountTs = now
+                let count = self.lines.count
+                DispatchQueue.main.async {
+                    self.eventCount = count
+                    self.lastEventSummary = summary
+                }
             }
         }
     }

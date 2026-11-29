@@ -284,14 +284,18 @@ struct FloorPlanCanvasView: View {
     }
 
     private func drawObjects(context: inout GraphicsContext, vp: ViewportTransform) {
+        let alignAngle = atan2(vp.sinA, vp.cosA)
         for obj in floorPlan.objects {
             let center = vp.toScreen(obj.center)
             let w = CGFloat(obj.width * vp.scale)
             let h = CGFloat(obj.depth * vp.scale)
-            let rect = CGRect(x: center.x - w * 0.5, y: center.y - h * 0.5, width: w, height: h)
+            var rotated = context
+            rotated.translateBy(x: center.x, y: center.y)
+            rotated.rotate(by: .radians(-(obj.yawRadians + alignAngle)))
+            let rect = CGRect(x: -w * 0.5, y: -h * 0.5, width: w, height: h)
             let path = Path(roundedRect: rect, cornerRadius: 5)
-            context.fill(path, with: .color(.white.opacity(0.05)))
-            context.stroke(path, with: .color(.white.opacity(0.16)), lineWidth: 1)
+            rotated.fill(path, with: .color(.white.opacity(0.05)))
+            rotated.stroke(path, with: .color(.white.opacity(0.16)), lineWidth: 1)
         }
     }
 

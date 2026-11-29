@@ -42,11 +42,22 @@ public final class RTISolver {
     private var trackedPos: Point2D?
     private var trackedVel: Point2D = .zero
     private var lastTrackTs: TimeInterval = 0
+    private var lastSolveTs: TimeInterval?
     private var consecutiveHits: Int = 0
     private var motionTrail: [Point2D] = []
 
     public init(config: Configuration = Configuration()) {
         self.config = config
+    }
+
+    public func resetTemporalState() {
+        temporalField = []
+        trackedPos = nil
+        trackedVel = .zero
+        lastTrackTs = 0
+        lastSolveTs = nil
+        consecutiveHits = 0
+        motionTrail = []
     }
 
     public func invalidateCache() {
@@ -55,11 +66,7 @@ public final class RTISolver {
         cachedReceiver = nil
         cachedPi = []
         cachedLinkCount = 0
-        temporalField = []
-        trackedPos = nil
-        trackedVel = .zero
-        consecutiveHits = 0
-        motionTrail = []
+        resetTemporalState()
     }
 
     /// Reconstructs a 2D RF attenuation/motion heatmap with 3x3 Gaussian spatial smoothing,
@@ -73,7 +80,7 @@ public final class RTISolver {
         let m = grid.count
         let n = links.count
         guard n > 0, m > 0 else {
-            consecutiveHits = 0
+            resetTemporalState()
             return RTIFrame(
                 timestamp: timestamp,
                 grid: grid,
@@ -88,25 +95,30 @@ public final class RTISolver {
             )
         }
 
-        let receiverPos = links[0].receiverPosition
-        let sig = links.map { "\($0.emitterID)@\((Int(($0.emitterPosition.x * 20).rounded()))),\((Int(($0.emitterPosition.y * 20).rounded())))" }
+        // Canonicalize link order by emitterID so dynamic motionZScore rank swaps
+        // never bust the Woodbury Cholesky projection cache.
+        let ordered = links.sorted { $0.emitterID < $1.emitterID }
+        let receiverPos = ordered[0].receiverPosition
+        let sig = ordered.map { "\($0.emitterID)@\((Int(($0.emitterPosition.x * 20).rounded()))),\((Int(($0.emitterPosition.y * 20).rounded())))" }
         let receiverMoved = cachedReceiver.map { $0.distance(to: receiverPos) > 0.12 } ?? true
+        let gridChanged = cachedGrid != grid
 
-        if cachedGrid != grid || cachedSignature != sig || receiverMoved || cachedLinkCount != n {
-            cachedPi = computeProjectionMatrix(links: links, grid: grid)
+        if gridChanged || cachedSignature != sig || receiverMoved || cachedLinkCount != n {
+            cachedPi = computeProjectionMatrix(links: ordered, grid: grid)
             cachedGrid = grid
             cachedSignature = sig
             cachedReceiver = receiverPos
             cachedLinkCount = n
-            if temporalField.count != m {
+            if gridChanged || temporalField.count != m {
                 temporalField = []
+                lastSolveTs = nil
             }
         }
 
         // 1. Packet-rate confidence-weighted link measurement vector y in R^N
         var y = Array(repeating: 0.0, count: n)
         for i in 0..<n {
-            let link = links[i]
+            let link = ordered[i]
             let rateConf = max(0.4, min(1.0, link.packetRateHz / 1.2))
             let raw: Double
             switch mode {
@@ -134,16 +146,23 @@ public final class RTISolver {
         // 2. 3x3 separable Gaussian spatial smoothing for smooth continuous thermal contours
         let smoothed = gaussianSmooth2D(rawValues, cols: grid.columns, rows: grid.rows)
 
-        // 3. Asymmetric temporal persistence (fast attack 0.48, smooth radar decay 0.22)
+        // 3. Frame-rate-invariant asymmetric temporal persistence
+        let dtSolve = lastSolveTs.map { timestamp - $0 }
+        let isDuplicateTs = dtSolve.map { abs($0) <= 1e-4 } ?? false
         if temporalField.count != m {
             temporalField = smoothed
-        } else {
+            lastSolveTs = timestamp
+        } else if !isDuplicateTs {
+            let dt = max(0.01, min(2.0, dtSolve ?? 0.2))
+            let alphaAttack = 1.0 - exp(-dt / 0.30)
+            let alphaDecay = 1.0 - exp(-dt / 0.80)
             for i in 0..<m {
                 let target = smoothed[i]
                 let prev = temporalField[i]
-                let alpha = target > prev ? 0.48 : 0.22
+                let alpha = target > prev ? alphaAttack : alphaDecay
                 temporalField[i] = prev + alpha * (target - prev)
             }
+            lastSolveTs = timestamp
         }
 
         var maxVal = 0.0
@@ -158,40 +177,47 @@ public final class RTISolver {
         // 4. Sub-voxel centroid + Alpha-Beta Kalman target smoother + 2-frame confirmation
         var confirmedPeak: Point2D?
         if maxIdx >= 0 && maxVal >= config.detectionThreshold {
-            consecutiveHits = min(100, consecutiveHits + 1)
-            let subPt = subvoxelCentroid(temporalField, grid: grid, peakIndex: maxIdx)
-            let dt = max(0.05, min(1.5, timestamp - lastTrackTs))
-            lastTrackTs = timestamp
+            if !isDuplicateTs || trackedPos == nil {
+                consecutiveHits = min(100, consecutiveHits + 1)
+                let subPt = subvoxelCentroid(temporalField, grid: grid, peakIndex: maxIdx)
+                let rawDt = lastTrackTs > 0 ? (timestamp - lastTrackTs) : 0.2
+                let dt = max(0.016, min(1.5, rawDt))
+                lastTrackTs = timestamp
 
-            let smoothedPt: Point2D
-            if let prev = trackedPos {
-                let predX = prev.x + trackedVel.x * dt
-                let predY = prev.y + trackedVel.y * dt
-                let errX = subPt.x - predX
-                let errY = subPt.y - predY
-                let nx = predX + 0.42 * errX
-                let ny = predY + 0.42 * errY
-                trackedVel = Point2D(
-                    x: max(-2.0, min(2.0, trackedVel.x + (0.14 / dt) * errX)),
-                    y: max(-2.0, min(2.0, trackedVel.y + (0.14 / dt) * errY))
-                )
-                smoothedPt = Point2D(x: nx, y: ny)
-            } else {
-                trackedVel = .zero
-                smoothedPt = subPt
+                let smoothedPt: Point2D
+                if let prev = trackedPos {
+                    let predX = prev.x + trackedVel.x * dt
+                    let predY = prev.y + trackedVel.y * dt
+                    let errX = subPt.x - predX
+                    let errY = subPt.y - predY
+                    let alphaK = 1.0 - exp(-dt / 0.36)
+                    let betaK = max(0.02, min(0.25, alphaK * 0.33))
+                    let nx = predX + alphaK * errX
+                    let ny = predY + alphaK * errY
+                    trackedVel = Point2D(
+                        x: max(-2.0, min(2.0, trackedVel.x + (betaK / dt) * errX)),
+                        y: max(-2.0, min(2.0, trackedVel.y + (betaK / dt) * errY))
+                    )
+                    smoothedPt = Point2D(x: nx, y: ny)
+                } else {
+                    trackedVel = .zero
+                    smoothedPt = subPt
+                }
+                trackedPos = smoothedPt
             }
-            trackedPos = smoothedPt
 
-            if consecutiveHits >= 2 || maxVal >= config.detectionThreshold * 1.6 {
-                confirmedPeak = smoothedPt
-                if motionTrail.last.map({ $0.distance(to: smoothedPt) >= 0.08 }) ?? true {
-                    motionTrail.append(smoothedPt)
-                    if motionTrail.count > 18 {
-                        motionTrail.removeFirst(motionTrail.count - 18)
+            if let pt = trackedPos, (consecutiveHits >= 2 || maxVal >= config.detectionThreshold * 1.6) {
+                confirmedPeak = pt
+                if !isDuplicateTs {
+                    if motionTrail.last.map({ $0.distance(to: pt) >= 0.08 }) ?? true {
+                        motionTrail.append(pt)
+                        if motionTrail.count > 18 {
+                            motionTrail.removeFirst(motionTrail.count - 18)
+                        }
                     }
                 }
             }
-        } else {
+        } else if !isDuplicateTs {
             consecutiveHits = max(0, consecutiveHits - 1)
             if consecutiveHits == 0 {
                 trackedPos = nil

@@ -33,6 +33,7 @@ public final class EmitterArrangementTracker {
         var referenceMean: Double
         var shiftedSince: TimeInterval?
         var highVarianceSince: TimeInterval?
+        var calmSince: TimeInterval?
         var recentSamples: [(timestamp: TimeInterval, rssi: Double)] = []
     }
 
@@ -77,7 +78,7 @@ public final class EmitterArrangementTracker {
         timestamp: TimeInterval,
         phoneIsStationary: Bool
     ) -> ArrangementUpdate? {
-        guard phoneIsStationary, rssi > -115.0 && rssi < 0.0 else { return nil }
+        guard phoneIsStationary, !emitter.isUserLocked, rssi > -115.0 && rssi < 0.0 else { return nil }
 
         var st = states[emitter.id] ?? TrackState(referenceMean: rssi)
         st.recentSamples.append((timestamp, rssi))
@@ -97,6 +98,7 @@ public final class EmitterArrangementTracker {
 
         // 1. Continuous high variance => emitter is actively moving (carried phone/watch/tablet).
         if stdDev >= activeMotionStdThresholdDB {
+            st.calmSince = nil
             if st.highVarianceSince == nil {
                 st.highVarianceSince = timestamp
             }
@@ -118,6 +120,7 @@ public final class EmitterArrangementTracker {
 
         // 2. Sustained steady shift => emitter relocated to a new resting spot!
         if abs(shiftDB) >= relocationThresholdDB && stdDev < activeMotionStdThresholdDB {
+            st.calmSince = nil
             if st.shiftedSince == nil {
                 st.shiftedSince = timestamp
             }
@@ -142,16 +145,24 @@ public final class EmitterArrangementTracker {
             }
         } else {
             st.shiftedSince = nil
-            // If previously marked mobile and now calm for 5+ seconds, settle back to stationary.
-            if emitter.mobility == .mobile && stdDev < 2.0 {
-                st.referenceMean = mean
-                states[emitter.id] = st
-                return ArrangementUpdate(
-                    emitterID: emitter.id,
-                    mobility: .stationary,
-                    newBaselineMean: mean,
-                    reason: "Device settled"
-                )
+            // If previously marked mobile or relocated and now calm for 5+ seconds, settle back to stationary.
+            if (emitter.mobility == .mobile || emitter.mobility == .relocated) && stdDev < 2.0 {
+                if st.calmSince == nil {
+                    st.calmSince = timestamp
+                }
+                if let calmStart = st.calmSince, timestamp - calmStart >= 5.0 {
+                    st.referenceMean = mean
+                    st.calmSince = nil
+                    states[emitter.id] = st
+                    return ArrangementUpdate(
+                        emitterID: emitter.id,
+                        mobility: .stationary,
+                        newBaselineMean: mean,
+                        reason: "Device settled"
+                    )
+                }
+            } else {
+                st.calmSince = nil
             }
         }
 

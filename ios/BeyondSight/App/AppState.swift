@@ -3,6 +3,26 @@ import Combine
 import SwiftUI
 import BeyondSightPhysics
 
+/// Thread-safe cache box for background `LocalSyncServer` reads without crossing `@MainActor`.
+private final class SyncPayloadCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var statusJSON: Data = Data("{\"status\":\"starting\"}\n".utf8)
+    private var liveJSON: Data = Data("{}\n".utf8)
+    private var snapshotJSON: Data = Data("{}\n".utf8)
+
+    func readStatus() -> Data { lock.lock(); defer { lock.unlock() }; return statusJSON }
+    func readLive() -> Data { lock.lock(); defer { lock.unlock() }; return liveJSON }
+    func readSnapshot() -> Data { lock.lock(); defer { lock.unlock() }; return snapshotJSON }
+
+    func writeLive(_ data: Data) { lock.lock(); liveJSON = data; lock.unlock() }
+    func writeStatusAndSnapshot(status: Data, snapshot: Data) {
+        lock.lock()
+        statusJSON = status
+        snapshotJSON = snapshot
+        lock.unlock()
+    }
+}
+
 /// Central application coordinator linking live iOS sensors, persistent apartment maps & baselines,
 /// dynamic moving-emitter arrangement tracking, the RTI physics engine, and local Wi-Fi log sync.
 @MainActor
@@ -26,7 +46,7 @@ final class AppState: ObservableObject {
     // MARK: - Published UI State
     @Published var floorPlan: FloorPlan = FloorPlan(name: "My Space")
     @Published var receiverPosition: Point2D = .zero
-    @Published var receiverHeading: Double = 0.0
+    var receiverHeading: Double = 0.0
     @Published var emitters: [String: RFEmitter] = [:]
     @Published var activeLinks: [RFLinkState] = []
     @Published var rtiFrame: RTIFrame?
@@ -40,6 +60,12 @@ final class AppState: ObservableObject {
     @Published var manualRoomCorners: [Point2D] = []
     @Published var toastMessage: String?
 
+    // Internal high-frequency emitter table flushed to `@Published emitters` on the 6.7 Hz physics tick
+    // so 100+ Hz BLE packet arrivals never trigger a SwiftUI redraw storm.
+    private var liveEmitters: [String: RFEmitter] = [:]
+    private var emittersDirty: Bool = false
+    private var localizationInFlight: Bool = false
+
     // Per-emitter walk-around samples for synthetic-aperture localization & path-loss fitting.
     private var walkSamples: [String: [RFSample]] = [:]
     private var rtiTimer: Timer?
@@ -47,11 +73,20 @@ final class AppState: ObservableObject {
     private var lastRTILogTime: TimeInterval = 0
     private var cancellables: Set<AnyCancellable> = []
 
-    // Thread-safe cached payloads for LocalSyncServer background reads.
-    private let cacheLock = NSLock()
-    private var cachedStatusJSON: Data = Data("{\"status\":\"starting\"}\n".utf8)
-    private var cachedLiveJSON: Data = Data("{}\n".utf8)
-    private var cachedSnapshotJSON: Data = Data("{}\n".utf8)
+    // Background JSON serialization queue + thread-safe payload cache for LocalSyncServer.
+    private let syncCache = SyncPayloadCache()
+    private let syncEncodeQueue = DispatchQueue(label: "com.beyondsight.syncencode", qos: .utility)
+    private let liveEncoder: JSONEncoder = {
+        let e = JSONEncoder()
+        e.dateEncodingStrategy = .iso8601
+        return e
+    }()
+    private let prettyEncoder: JSONEncoder = {
+        let e = JSONEncoder()
+        e.outputFormatting = [.prettyPrinted, .sortedKeys]
+        e.dateEncodingStrategy = .iso8601
+        return e
+    }()
 
     init() {
         forwardServiceUpdates()
@@ -80,7 +115,9 @@ final class AppState: ObservableObject {
         baselineSavedAt = nil
         mapSavedAt = nil
         floorPlan = FloorPlan(name: "My Space")
+        liveEmitters.removeAll()
         emitters.removeAll()
+        emittersDirty = false
         activeLinks.removeAll()
         walkSamples.removeAll()
         fieldSamples.removeAll()
@@ -100,7 +137,7 @@ final class AppState: ObservableObject {
             savedAt: now,
             floorPlan: floorPlan,
             receiverPosition: receiverPosition,
-            emitters: Array(emitters.values),
+            emitters: Array(liveEmitters.values),
             baselines: linkProcessor.exportBaselines(),
             baselineSavedAt: baselineSavedAt
         )
@@ -154,12 +191,13 @@ final class AppState: ObservableObject {
 
     /// Manually pins or moves an emitter to a specific 2D floorplan coordinate and locks it as a stationary anchor.
     func pinEmitter(id: String, at point: Point2D) {
-        guard var emitter = emitters[id] else { return }
+        guard var emitter = liveEmitters[id] ?? emitters[id] else { return }
         emitter.position = point
         emitter.positionUncertaintyMeters = 0.25
         emitter.isStationaryAnchor = true
         emitter.isUserLocked = true
         emitter.mobility = .stationary
+        liveEmitters[id] = emitter
         emitters[id] = emitter
         rtiSolver.invalidateCache()
         recomputePathLossFit()
@@ -168,8 +206,9 @@ final class AppState: ObservableObject {
     }
 
     func toggleAnchorStatus(id: String) {
-        guard var emitter = emitters[id] else { return }
+        guard var emitter = liveEmitters[id] ?? emitters[id] else { return }
         emitter.isStationaryAnchor.toggle()
+        liveEmitters[id] = emitter
         emitters[id] = emitter
         rtiSolver.invalidateCache()
         saveWorkspaceToDisk()
@@ -177,7 +216,7 @@ final class AppState: ObservableObject {
 
     func recomputePathLossFit() {
         guard let eid = selectedEmitterID,
-              let emitter = emitters[eid],
+              let emitter = liveEmitters[eid] ?? emitters[eid],
               let pos = emitter.position,
               let samples = walkSamples[eid] else {
             pathLossFit = nil
@@ -186,12 +225,9 @@ final class AppState: ObservableObject {
         pathLossFit = PathLossAnalyzer.fit(samples: samples, emitterPosition: pos, floorPlan: floorPlan)
     }
 
+    /// Reads the latest pre-serialized snapshot JSON without triggering synchronous main-thread encoding.
     func exportSessionJSON() -> String {
-        refreshCachedSyncPayloads()
-        cacheLock.lock()
-        let data = cachedSnapshotJSON
-        cacheLock.unlock()
-        return String(data: data, encoding: .utf8) ?? "{}"
+        String(data: syncCache.readSnapshot(), encoding: .utf8) ?? "{}"
     }
 
     var sortedEmitters: [RFEmitter] {
@@ -254,7 +290,8 @@ final class AppState: ObservableObject {
         receiverPosition = saved.receiverPosition
         mapSavedAt = saved.savedAt
         baselineSavedAt = saved.baselineSavedAt
-        emitters = Dictionary(uniqueKeysWithValues: saved.emitters.map { ($0.id, $0) })
+        liveEmitters = Dictionary(uniqueKeysWithValues: saved.emitters.map { ($0.id, $0) })
+        emitters = liveEmitters
         linkProcessor.restoreBaselines(saved.baselines)
         isBaselinesLocked = saved.baselines.contains(where: \.isLocked)
         if isBaselinesLocked {
@@ -267,6 +304,8 @@ final class AppState: ObservableObject {
     }
 
     private func forwardServiceUpdates() {
+        // Only forward low-frequency state-change publishers (all high-frequency properties
+        // were moved off @Published or throttled inside their services).
         bleScanner.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
         localNetwork.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
         motionGate.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
@@ -299,39 +338,19 @@ final class AppState: ObservableObject {
     }
 
     private func wireSyncServer() {
-        syncServer.statusProvider = { [weak self] in
-            guard let self else { return Data("{}".utf8) }
-            self.cacheLock.lock()
-            let data = self.cachedStatusJSON
-            self.cacheLock.unlock()
-            return data
-        }
-        syncServer.liveProvider = { [weak self] in
-            guard let self else { return Data("{}".utf8) }
-            self.cacheLock.lock()
-            let data = self.cachedLiveJSON
-            self.cacheLock.unlock()
-            return data
-        }
-        syncServer.snapshotProvider = { [weak self] in
-            guard let self else { return Data("{}".utf8) }
-            self.cacheLock.lock()
-            let data = self.cachedSnapshotJSON
-            self.cacheLock.unlock()
-            return data
-        }
-        syncServer.logsProvider = { [weak self] in
-            self?.telemetryLogger.exportJSONL() ?? Data()
-        }
-        syncServer.onClearLogs = { [weak self] in
-            self?.telemetryLogger.clear()
-        }
+        let cache = syncCache
+        let logger = telemetryLogger
+        syncServer.statusProvider = { cache.readStatus() }
+        syncServer.liveProvider = { cache.readLive() }
+        syncServer.snapshotProvider = { cache.readSnapshot() }
+        syncServer.logsProvider = { logger.exportJSONL() }
+        syncServer.onClearLogs = { logger.clear() }
     }
 
     private func handleLiveBLEObservation(_ obs: BLEObservation) {
         let tx = obs.txPowerHint ?? -59.0
         var emitter: RFEmitter
-        if let existing = emitters[obs.emitterID] {
+        if let existing = liveEmitters[obs.emitterID] {
             emitter = existing
         } else {
             let initPos = initialRadialEstimate(emitterID: obs.emitterID, rssi: obs.rssi, txPower: tx)
@@ -346,7 +365,9 @@ final class AppState: ObservableObject {
                 txPowerAt1m: tx,
                 isStationaryAnchor: autoAnchor && obs.kind != .wearable
             )
-            arrangementTracker.seedBaseline(emitterID: obs.emitterID, mean: obs.rssi)
+            if motionGate.isStationary {
+                arrangementTracker.seedBaseline(emitterID: obs.emitterID, mean: obs.rssi)
+            }
         }
 
         emitter.lastRSSI = obs.rssi
@@ -399,7 +420,8 @@ final class AppState: ObservableObject {
             }
         }
 
-        emitters[obs.emitterID] = emitter
+        liveEmitters[obs.emitterID] = emitter
+        emittersDirty = true
         if selectedEmitterID == nil {
             selectedEmitterID = obs.emitterID
         }
@@ -472,46 +494,77 @@ final class AppState: ObservableObject {
 
     private func handleCSIPacket(_ packet: CSIPacket) {
         let emitterID = "csi-\(packet.nodeID)"
-        if emitters[emitterID] == nil {
-            emitters[emitterID] = RFEmitter(
-                id: emitterID,
-                name: "ESP32-S3 CSI (\(packet.nodeID))",
-                vendor: "Espressif CSI",
-                kind: .espCSI,
-                position: floorPlan.bounds().center,
-                positionUncertaintyMeters: 0.2,
-                isStationaryAnchor: true,
-                isUserLocked: true,
-                lastRSSI: packet.rssi
-            )
-        }
+        var emitter = liveEmitters[emitterID] ?? RFEmitter(
+            id: emitterID,
+            name: "ESP32-S3 CSI (\(packet.nodeID))",
+            vendor: "Espressif CSI",
+            kind: .espCSI,
+            position: floorPlan.bounds().center,
+            positionUncertaintyMeters: 0.2,
+            isStationaryAnchor: true,
+            isUserLocked: true,
+            lastRSSI: packet.rssi
+        )
+        emitter.lastRSSI = packet.rssi
+        emitter.lastSeen = Date()
+        emitter.sampleCount += 1
+        liveEmitters[emitterID] = emitter
+        emittersDirty = true
+
         let effectiveRSSI = packet.rssi - packet.subcarrierEnergy * 0.4
+        // Stamp with Apple ReferenceDate epoch to stay aligned with BLE & physicsTick()
+        let nowTs = Date().timeIntervalSinceReferenceDate
         linkProcessor.ingest(
             emitterID: emitterID,
             rssi: effectiveRSSI,
-            timestamp: packet.timestamp,
+            timestamp: nowTs,
             phoneIsStationary: true
         )
     }
 
     private func recomputeAllLocalizations(force: Bool) {
-        var changed = false
-        for (id, var emitter) in emitters {
-            if emitter.isUserLocked && !force { continue }
+        guard !localizationInFlight || force else { return }
+        // Snapshot unlocked emitters with sufficient samples and run LM off @MainActor.
+        var jobs: [(id: String, samples: [RFSample])] = []
+        for (id, emitter) in liveEmitters {
+            if emitter.isUserLocked { continue }
             guard let samples = walkSamples[id], samples.count >= localizer.minSamplesRequired else { continue }
-            if let result = localizer.localize(samples: samples, floorPlan: floorPlan) {
-                emitter.position = result.position
-                emitter.txPowerAt1m = result.txPowerAt1m
-                emitter.positionUncertaintyMeters = result.uncertaintyMeters
-                if result.isLikelyStationary && emitter.kind != .wearable {
-                    emitter.isStationaryAnchor = true
-                }
-                emitters[id] = emitter
-                changed = true
-            }
+            jobs.append((id, samples))
         }
-        if changed {
-            recomputePathLossFit()
+        guard !jobs.isEmpty else { return }
+
+        localizationInFlight = true
+        let localizerCopy = localizer
+        let planCopy = floorPlan
+
+        Task.detached(priority: .utility) { [weak self] in
+            var results: [(String, LocalizationResult)] = []
+            results.reserveCapacity(jobs.count)
+            for (id, samples) in jobs {
+                if let res = localizerCopy.localize(samples: samples, floorPlan: planCopy) {
+                    results.append((id, res))
+                }
+            }
+            await MainActor.run {
+                guard let self else { return }
+                self.localizationInFlight = false
+                var changed = false
+                for (id, res) in results {
+                    guard var em = self.liveEmitters[id], !em.isUserLocked else { continue }
+                    em.position = res.position
+                    em.txPowerAt1m = res.txPowerAt1m
+                    em.positionUncertaintyMeters = res.uncertaintyMeters
+                    if res.isLikelyStationary && em.kind != .wearable {
+                        em.isStationaryAnchor = true
+                    }
+                    self.liveEmitters[id] = em
+                    changed = true
+                }
+                if changed {
+                    self.emittersDirty = true
+                    self.recomputePathLossFit()
+                }
+            }
         }
     }
 
@@ -530,7 +583,13 @@ final class AppState: ObservableObject {
 
     private func physicsTick() {
         let now = Date().timeIntervalSinceReferenceDate
+        if emittersDirty {
+            emitters = liveEmitters
+            emittersDirty = false
+        }
+
         let anchors = stationaryAnchors
+        let visible = computeVisibleMapEmitters(anchors: anchors)
         let links = linkProcessor.evaluateLinks(
             anchors: anchors,
             receiverPosition: receiverPosition,
@@ -539,11 +598,14 @@ final class AppState: ObservableObject {
         )
         activeLinks = links
 
-        let bounds = effectiveBounds(anchors: visibleMapEmitters)
+        let bounds = effectiveBounds(anchors: visible)
         let grid = VoxelGrid(bounds: bounds, cellSize: 0.35, maxVoxels: 420)
-        var frame = rtiSolver.solve(links: links, grid: grid, mode: rtiMode, timestamp: now)
-        if !motionGate.isStationary {
-            // Suppress false motion heatmaps/alerts while carrying the phone around.
+        let frame: RTIFrame
+        if motionGate.isStationary {
+            frame = rtiSolver.solve(links: links, grid: grid, mode: rtiMode, timestamp: now)
+        } else {
+            // Reset temporal/tracker state while walking so stale artifacts never bleed in on stop.
+            rtiSolver.resetTemporalState()
             frame = RTIFrame(
                 timestamp: now,
                 grid: grid,
@@ -556,7 +618,7 @@ final class AppState: ObservableObject {
             )
         }
         rtiFrame = frame
-        refreshLiveStreamPayload(frame: frame, links: links)
+        refreshLiveStreamPayload(frame: frame, links: links, visibleEmitters: visible)
 
         if now - lastRTILogTime >= 1.0 {
             lastRTILogTime = now
@@ -565,8 +627,20 @@ final class AppState: ObservableObject {
         }
     }
 
-    private func refreshLiveStreamPayload(frame: RTIFrame, links: [RFLinkState]) {
-        struct LiveDTO: Codable {
+    private func computeVisibleMapEmitters(anchors: [RFEmitter]) -> [RFEmitter] {
+        let now = Date()
+        var byID: [String: RFEmitter] = [:]
+        for a in anchors { byID[a.id] = a }
+        for e in emitters.values where e.position != nil && now.timeIntervalSince(e.lastSeen) < 25.0 {
+            if e.isUserLocked || (e.mobility != .stationary && e.lastRSSI >= -75.0) {
+                byID[e.id] = e
+            }
+        }
+        return Array(byID.values)
+    }
+
+    private func refreshLiveStreamPayload(frame: RTIFrame, links: [RFLinkState], visibleEmitters: [RFEmitter]) {
+        struct LiveDTO: Codable, Sendable {
             let timestamp: Date
             let imuStationary: Bool
             let floorPlan: FloorPlan
@@ -575,25 +649,26 @@ final class AppState: ObservableObject {
             let activeLinks: [RFLinkState]
             let rtiFrame: RTIFrame
         }
-        let enc = JSONEncoder()
-        enc.dateEncodingStrategy = .iso8601
         let dto = LiveDTO(
             timestamp: Date(),
             imuStationary: motionGate.isStationary,
             floorPlan: floorPlan,
             receiverPosition: receiverPosition,
-            emitters: visibleMapEmitters,
+            emitters: visibleEmitters,
             activeLinks: links,
             rtiFrame: frame
         )
-        guard let data = try? enc.encode(dto) else { return }
-        cacheLock.lock()
-        cachedLiveJSON = data
-        cacheLock.unlock()
+        let cache = syncCache
+        let enc = liveEncoder
+        syncEncodeQueue.async {
+            if let data = try? enc.encode(dto) {
+                cache.writeLive(data)
+            }
+        }
     }
 
     private func refreshCachedSyncPayloads() {
-        struct StatusDTO: Codable {
+        struct StatusDTO: Codable, Sendable {
             let ok: Bool
             let coreVersion: String
             let timestamp: Date
@@ -608,7 +683,7 @@ final class AppState: ObservableObject {
             let maxRTIIntensity: Double
             let throughWallDetected: Bool
         }
-        struct SnapshotDTO: Codable {
+        struct SnapshotDTO: Codable, Sendable {
             let exportedAt: Date
             let floorPlan: FloorPlan
             let receiverPosition: Point2D
@@ -619,17 +694,13 @@ final class AppState: ObservableObject {
             let fieldSampleCount: Int
         }
 
-        let enc = JSONEncoder()
-        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        enc.dateEncodingStrategy = .iso8601
-
         let status = StatusDTO(
             ok: true,
             coreVersion: beyondSightCoreVersion(),
             timestamp: Date(),
             bleState: bleScanner.authorizationState,
             packetsPerSecond: bleScanner.packetsPerSecond,
-            emitterCount: emitters.count,
+            emitterCount: liveEmitters.count,
             activeLinkCount: activeLinks.count,
             wallCount: floorPlan.walls.count,
             baselineLocked: isBaselinesLocked,
@@ -642,20 +713,20 @@ final class AppState: ObservableObject {
             exportedAt: Date(),
             floorPlan: floorPlan,
             receiverPosition: receiverPosition,
-            emitters: Array(emitters.values),
+            emitters: Array(liveEmitters.values),
             baselines: linkProcessor.exportBaselines(),
             activeLinks: activeLinks,
             pathLossFit: pathLossFit,
             fieldSampleCount: fieldSamples.count
         )
 
-        let sData = (try? enc.encode(status)) ?? Data("{\"ok\":true}".utf8)
-        let snapData = (try? enc.encode(snapshot)) ?? Data("{}".utf8)
-
-        cacheLock.lock()
-        cachedStatusJSON = sData
-        cachedSnapshotJSON = snapData
-        cacheLock.unlock()
+        let cache = syncCache
+        let enc = prettyEncoder
+        syncEncodeQueue.async {
+            let sData = (try? enc.encode(status)) ?? Data("{\"ok\":true}".utf8)
+            let snapData = (try? enc.encode(snapshot)) ?? Data("{}".utf8)
+            cache.writeStatusAndSnapshot(status: sData, snapshot: snapData)
+        }
     }
 
     private func effectiveBounds(anchors: [RFEmitter]) -> FloorBounds {

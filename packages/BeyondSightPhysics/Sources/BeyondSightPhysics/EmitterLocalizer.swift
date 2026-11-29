@@ -98,14 +98,20 @@ public final class EmitterLocalizer: Sendable {
             Point2D(x: strongest.x, y: strongest.y - 0.7)
         ]
 
+        let priorW = txHint != nil ? 0.5 : 0.06
+        let priorTarget = txHint ?? defaultTxPower
         var bestState = (x: x, y: y, p0: p0, cost: Double.infinity)
 
         for seed in seeds {
-            var cx = seed.x
-            var cy = seed.y
+            var cx = max(clampBounds.minX, min(clampBounds.maxX, seed.x))
+            var cy = max(clampBounds.minY, min(clampBounds.maxY, seed.y))
             var cp0 = p0
             var lambda = 0.1
-            var currentCost = evaluateCost(x: cx, y: cy, p0: cp0, n: n, samples: samples, floorPlan: floorPlan)
+            var currentCost = evaluateCost(
+                x: cx, y: cy, p0: cp0, n: n,
+                priorW: priorW, priorTarget: priorTarget,
+                samples: samples, floorPlan: floorPlan
+            )
 
             for _ in 0..<30 {
                 // Solve 3x3 normal equations (J^T J + lambda * diag) * delta = J^T r
@@ -145,8 +151,6 @@ public final class EmitterLocalizer: Sendable {
                 }
 
                 // Weak prior on P0 around typical BLE TX power (-59 dBm) to prevent distance/power ambiguity.
-                let priorW = txHint != nil ? 0.5 : 0.06
-                let priorTarget = txHint ?? defaultTxPower
                 h22 += priorW
                 g2 += priorW * (priorTarget - cp0)
 
@@ -167,7 +171,11 @@ public final class EmitterLocalizer: Sendable {
                 let ny = max(clampBounds.minY, min(clampBounds.maxY, cy + max(-1.5, min(1.5, step.1))))
                 let np0 = max(-78.0, min(-38.0, cp0 + max(-4.0, min(4.0, step.2))))
 
-                let newCost = evaluateCost(x: nx, y: ny, p0: np0, n: n, samples: samples, floorPlan: floorPlan)
+                let newCost = evaluateCost(
+                    x: nx, y: ny, p0: np0, n: n,
+                    priorW: priorW, priorTarget: priorTarget,
+                    samples: samples, floorPlan: floorPlan
+                )
                 if newCost < currentCost {
                     let improvement = currentCost - newCost
                     cx = nx
@@ -222,11 +230,14 @@ public final class EmitterLocalizer: Sendable {
         y: Double,
         p0: Double,
         n: Double,
+        priorW: Double,
+        priorTarget: Double,
         samples: [RFSample],
         floorPlan: FloorPlan?
     ) -> Double {
         let pt = Point2D(x: x, y: y)
-        var cost = 0.0
+        let dp = p0 - priorTarget
+        var cost = priorW * dp * dp
         for s in samples {
             let dx = x - s.receiverPosition.x
             let dy = y - s.receiverPosition.y

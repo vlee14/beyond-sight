@@ -24,7 +24,30 @@ export class Radar3DRenderer {
     this.enabled = false;
     this._lastRight = { x: 1, y: 0, z: 0 };
     this._lastUp = { x: 0, y: 0, z: 1 };
+    this._cssW = 800;
+    this._cssH = 600;
+    this._cachedPlan = null;
+    this._planMeta = null;
+    this._drawList = [];
+    this._bindResize();
     this._bindInteractions();
+  }
+
+  _bindResize() {
+    const updateSize = () => {
+      const rect = this.canvas.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        this._cssW = Math.max(200, Math.floor(rect.width));
+        this._cssH = Math.max(200, Math.floor(rect.height));
+      }
+    };
+    updateSize();
+    if (typeof ResizeObserver !== "undefined") {
+      this._ro = new ResizeObserver(updateSize);
+      this._ro.observe(this.canvas);
+    } else {
+      window.addEventListener("resize", updateSize);
+    }
   }
 
   setEnabled(enabled) {
@@ -110,10 +133,9 @@ export class Radar3DRenderer {
       nowMs = performance.now()
     } = state;
 
-    const rect = this.canvas.getBoundingClientRect();
     const dpr = window.devicePixelRatio || 1;
-    const w = Math.max(200, Math.floor(rect.width));
-    const h = Math.max(200, Math.floor(rect.height));
+    const w = this._cssW;
+    const h = this._cssH;
     if (this.canvas.width !== Math.floor(w * dpr) || this.canvas.height !== Math.floor(h * dpr)) {
       this.canvas.width = Math.floor(w * dpr);
       this.canvas.height = Math.floor(h * dpr);
@@ -130,18 +152,28 @@ export class Radar3DRenderer {
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, w, h);
 
-    // Align floorplan so longest wall runs cleanly along X
-    const align = longestWallAlignmentAngle(floorPlan);
-    const cosA = Math.cos(align), sinA = Math.sin(align);
-
-    const xs = [], ys = [];
-    for (const wall of floorPlan?.walls || []) {
-      xs.push(wall.start.x, wall.end.x);
-      ys.push(wall.start.y, wall.end.y);
+    // Cache floorplan alignment & center by reference
+    const wallCount = floorPlan?.walls?.length || 0;
+    if (this._cachedPlan !== floorPlan || this._planMeta?.wallCount !== wallCount) {
+      const align = longestWallAlignmentAngle(floorPlan);
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      for (const wall of floorPlan?.walls || []) {
+        minX = Math.min(minX, wall.start.x, wall.end.x);
+        maxX = Math.max(maxX, wall.start.x, wall.end.x);
+        minY = Math.min(minY, wall.start.y, wall.end.y);
+        maxY = Math.max(maxY, wall.start.y, wall.end.y);
+      }
+      this._cachedPlan = floorPlan;
+      this._planMeta = {
+        wallCount,
+        align,
+        cosA: Math.cos(align),
+        sinA: Math.sin(align),
+        center: Number.isFinite(minX) ? { x: (minX + maxX) * 0.5, y: (minY + maxY) * 0.5 } : null
+      };
     }
-    const center = xs.length
-      ? { x: (Math.min(...xs) + Math.max(...xs)) * 0.5, y: (Math.min(...ys) + Math.max(...ys)) * 0.5 }
-      : receiverPosition;
+    const { align, cosA, sinA } = this._planMeta;
+    const center = this._planMeta.center || receiverPosition;
 
     // World (x, floorY) + vertical height z -> aligned centered 3D (X, Y_depth, Z_up)
     const toLocal3D = (pt, z = 0) => {
@@ -228,42 +260,22 @@ export class Radar3DRenderer {
     ctx.lineWidth = 1.5;
     ctx.stroke();
 
-    // Collect depth-sorted translucent primitives (walls, furniture, volumetric RTI pillars)
-    const drawables = [];
+    // Collect depth-sorted translucent primitives into flat tagged structs (no per-voxel closures)
+    const drawables = this._drawList;
+    drawables.length = 0;
 
     // 3. Translucent Glass RoomPlan Walls
     for (const wall of floorPlan?.walls || []) {
       const wallH = wall.height || 2.55;
-      const b0 = toLocal3D(wall.start, 0);
-      const b1 = toLocal3D(wall.end, 0);
-      const t1 = toLocal3D(wall.end, wallH);
-      const t0 = toLocal3D(wall.start, wallH);
-      const pts = [project(b0), project(b1), project(t1), project(t0)];
-      if (pts.some((p) => !p)) continue;
-      const avgDepth = (pts[0].depth + pts[1].depth + pts[2].depth + pts[3].depth) * 0.25;
+      const b0 = project(toLocal3D(wall.start, 0));
+      const b1 = project(toLocal3D(wall.end, 0));
+      const t1 = project(toLocal3D(wall.end, wallH));
+      const t0 = project(toLocal3D(wall.start, wallH));
+      if (!b0 || !b1 || !t1 || !t0) continue;
       drawables.push({
-        depth: avgDepth,
-        draw: () => {
-          ctx.beginPath();
-          ctx.moveTo(pts[0].x, pts[0].y);
-          ctx.lineTo(pts[1].x, pts[1].y);
-          ctx.lineTo(pts[2].x, pts[2].y);
-          ctx.lineTo(pts[3].x, pts[3].y);
-          ctx.closePath();
-          ctx.fillStyle = "rgba(148, 197, 255, 0.09)";
-          ctx.fill();
-          ctx.strokeStyle = "rgba(186, 230, 253, 0.42)";
-          ctx.lineWidth = 1.4;
-          ctx.stroke();
-
-          // Bright floor footprint line
-          ctx.beginPath();
-          ctx.moveTo(pts[0].x, pts[0].y);
-          ctx.lineTo(pts[1].x, pts[1].y);
-          ctx.strokeStyle = "rgba(241, 245, 249, 0.9)";
-          ctx.lineWidth = 2.6;
-          ctx.stroke();
-        }
+        type: 0,
+        depth: (b0.depth + b1.depth + t1.depth + t0.depth) * 0.25,
+        b0, b1, t1, t0
       });
     }
 
@@ -276,101 +288,138 @@ export class Radar3DRenderer {
       const p3 = project(toLocal3D(door.start, dh));
       if (!p0 || !p1 || !p2 || !p3) continue;
       drawables.push({
+        type: 1,
         depth: (p0.depth + p1.depth) * 0.5 - 0.05,
-        draw: () => {
-          ctx.save();
-          ctx.strokeStyle = "rgba(34, 211, 238, 0.85)";
-          ctx.lineWidth = 1.8;
-          ctx.setLineDash([4, 3]);
-          ctx.beginPath();
-          ctx.moveTo(p0.x, p0.y); ctx.lineTo(p3.x, p3.y);
-          ctx.lineTo(p2.x, p2.y); ctx.lineTo(p1.x, p1.y);
-          ctx.stroke();
-          ctx.restore();
-        }
+        p0, p1, p2, p3
       });
     }
 
-    // 5. 3D Furniture Blocks
+    // 5. 3D Furniture Blocks (rotated by yawRadians + floor alignment)
     for (const obj of floorPlan?.objects || []) {
       const hw = (obj.width || 0.7) * 0.5;
       const hd = (obj.depth || 0.7) * 0.5;
       const oh = obj.category?.toLowerCase().includes("chair") ? 0.8 : 0.72;
       const c = toLocal3D(obj.center, 0);
-      const base = [
-        { x: c.x - hw, y: c.y - hd, z: 0 },
-        { x: c.x + hw, y: c.y - hd, z: 0 },
-        { x: c.x + hw, y: c.y + hd, z: 0 },
-        { x: c.x - hw, y: c.y + hd, z: 0 }
+      const yaw = (obj.yawRadians || 0) + align;
+      const cy = Math.cos(yaw), sy = Math.sin(yaw);
+      const corners = [
+        [-hw, -hd], [hw, -hd], [hw, hd], [-hw, hd]
       ];
-      const top = base.map((p) => ({ ...p, z: oh }));
-      const bp = base.map(project), tp = top.map(project);
-      if (bp.some((p) => !p) || tp.some((p) => !p)) continue;
-      const depth = bp.reduce((s, p) => s + p.depth, 0) * 0.25;
-      drawables.push({
-        depth,
-        draw: () => {
-          ctx.fillStyle = "rgba(100, 116, 139, 0.16)";
-          ctx.strokeStyle = "rgba(148, 163, 184, 0.35)";
-          ctx.lineWidth = 1;
-          // Top face
-          ctx.beginPath();
-          ctx.moveTo(tp[0].x, tp[0].y);
-          for (let i = 1; i < 4; i++) ctx.lineTo(tp[i].x, tp[i].y);
-          ctx.closePath();
-          ctx.fill(); ctx.stroke();
-          // Vertical posts
-          ctx.beginPath();
-          for (let i = 0; i < 4; i++) {
-            ctx.moveTo(bp[i].x, bp[i].y); ctx.lineTo(tp[i].x, tp[i].y);
-          }
-          ctx.stroke();
-        }
-      });
+      const bp = [];
+      const tp = [];
+      let valid = true;
+      let depthSum = 0;
+      for (let i = 0; i < 4; i++) {
+        const rx = corners[i][0] * cy - corners[i][1] * sy;
+        const ry = corners[i][0] * sy + corners[i][1] * cy;
+        const bPt = project({ x: c.x + rx, y: c.y + ry, z: 0 });
+        const tPt = project({ x: c.x + rx, y: c.y + ry, z: oh });
+        if (!bPt || !tPt) { valid = false; break; }
+        bp.push(bPt);
+        tp.push(tPt);
+        depthSum += bPt.depth;
+      }
+      if (!valid) continue;
+      drawables.push({ type: 2, depth: depthSum * 0.25, bp, tp });
     }
 
     // 6. Volumetric 3D RTI Energy Columns
-    if (isArmed && rtiFrame && rtiFrame.values?.length) {
+    if (isArmed && rtiFrame && rtiFrame.values?.length && rtiFrame.grid?.centers?.length) {
       const normDenom = Math.max(0.75, rtiFrame.maxIntensity || 0.75);
-      for (let i = 0; i < rtiFrame.values.length; i++) {
+      const cellSize = rtiFrame.grid.cellSize || 0.35;
+      const count = Math.min(rtiFrame.values.length, rtiFrame.grid.centers.length);
+      for (let i = 0; i < count; i++) {
         const v = rtiFrame.values[i];
         if (v < 0.16) continue;
-        const t = Math.min(1, v / normDenom);
-        const colH = 0.25 + t * 1.55; // rises up to ~1.8m human height
         const pt = rtiFrame.grid.centers[i];
+        if (!pt) continue;
+        const t = Math.min(1, v / normDenom);
+        const colH = 0.25 + t * 1.55;
         const b = project(toLocal3D(pt, 0.02));
         const top = project(toLocal3D(pt, colH));
         if (!b || !top) continue;
-        const rad = Math.max(4, (rtiFrame.grid.cellSize * 0.55 * focal) / b.depth);
+        const rad = Math.max(4, (cellSize * 0.55 * focal) / b.depth);
         const rgb = t < 0.45 ? "34,211,238" : t < 0.75 ? "251,146,60" : "248,113,113";
-        drawables.push({
-          depth: b.depth,
-          draw: () => {
-            const grad = ctx.createLinearGradient(b.x, b.y, top.x, top.y);
-            grad.addColorStop(0, `rgba(${rgb},${0.18 + 0.45 * t})`);
-            grad.addColorStop(1, `rgba(${rgb},0.02)`);
-            ctx.fillStyle = grad;
-            ctx.beginPath();
-            ctx.moveTo(b.x - rad, b.y);
-            ctx.lineTo(b.x + rad, b.y);
-            ctx.lineTo(top.x + rad * 0.45, top.y);
-            ctx.lineTo(top.x - rad * 0.45, top.y);
-            ctx.closePath();
-            ctx.fill();
-
-            // Glowing floor base disc
-            ctx.fillStyle = `rgba(${rgb},${0.25 + 0.4 * t})`;
-            ctx.beginPath();
-            ctx.ellipse(b.x, b.y, rad, rad * 0.45, 0, 0, Math.PI * 2);
-            ctx.fill();
-          }
-        });
+        drawables.push({ type: 3, depth: b.depth, b, top, rad, rgb, t });
       }
     }
 
     // Painter's algorithm sort (far -> near)
     drawables.sort((a, b) => b.depth - a.depth);
-    for (const d of drawables) d.draw();
+    for (let idx = 0; idx < drawables.length; idx++) {
+      const d = drawables[idx];
+      if (d.type === 0) {
+        ctx.beginPath();
+        ctx.moveTo(d.b0.x, d.b0.y);
+        ctx.lineTo(d.b1.x, d.b1.y);
+        ctx.lineTo(d.t1.x, d.t1.y);
+        ctx.lineTo(d.t0.x, d.t0.y);
+        ctx.closePath();
+        ctx.fillStyle = "rgba(148, 197, 255, 0.09)";
+        ctx.fill();
+        ctx.strokeStyle = "rgba(186, 230, 253, 0.42)";
+        ctx.lineWidth = 1.4;
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.moveTo(d.b0.x, d.b0.y);
+        ctx.lineTo(d.b1.x, d.b1.y);
+        ctx.strokeStyle = "rgba(241, 245, 249, 0.9)";
+        ctx.lineWidth = 2.6;
+        ctx.stroke();
+      } else if (d.type === 1) {
+        ctx.save();
+        ctx.strokeStyle = "rgba(34, 211, 238, 0.85)";
+        ctx.lineWidth = 1.8;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.moveTo(d.p0.x, d.p0.y); ctx.lineTo(d.p3.x, d.p3.y);
+        ctx.lineTo(d.p2.x, d.p2.y); ctx.lineTo(d.p1.x, d.p1.y);
+        ctx.stroke();
+        ctx.restore();
+      } else if (d.type === 2) {
+        ctx.fillStyle = "rgba(100, 116, 139, 0.16)";
+        ctx.strokeStyle = "rgba(148, 163, 184, 0.35)";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(d.tp[0].x, d.tp[0].y);
+        for (let i = 1; i < 4; i++) ctx.lineTo(d.tp[i].x, d.tp[i].y);
+        ctx.closePath();
+        ctx.fill(); ctx.stroke();
+        ctx.beginPath();
+        for (let i = 0; i < 4; i++) {
+          ctx.moveTo(d.bp[i].x, d.bp[i].y); ctx.lineTo(d.tp[i].x, d.tp[i].y);
+        }
+        ctx.stroke();
+      } else {
+        // Two-band tapered volumetric column (avoids 400+ createLinearGradient calls/frame)
+        const midX = (d.b.x + d.top.x) * 0.5;
+        const midY = (d.b.y + d.top.y) * 0.5;
+        const midRad = d.rad * 0.72;
+        ctx.fillStyle = `rgba(${d.rgb},${0.16 + 0.38 * d.t})`;
+        ctx.beginPath();
+        ctx.moveTo(d.b.x - d.rad, d.b.y);
+        ctx.lineTo(d.b.x + d.rad, d.b.y);
+        ctx.lineTo(midX + midRad, midY);
+        ctx.lineTo(midX - midRad, midY);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.fillStyle = `rgba(${d.rgb},${0.06 + 0.16 * d.t})`;
+        ctx.beginPath();
+        ctx.moveTo(midX - midRad, midY);
+        ctx.lineTo(midX + midRad, midY);
+        ctx.lineTo(d.top.x + d.rad * 0.45, d.top.y);
+        ctx.lineTo(d.top.x - d.rad * 0.45, d.top.y);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.fillStyle = `rgba(${d.rgb},${0.25 + 0.4 * d.t})`;
+        ctx.beginPath();
+        ctx.ellipse(d.b.x, d.b.y, d.rad, d.rad * 0.45, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
 
     // 7. 3D Suspended RF Links (at ~0.95m height, visibly penetrating glass walls!)
     const linkZ = 0.95;
@@ -436,7 +485,8 @@ export class Radar3DRenderer {
         ctx.font = "600 10px ui-sans-serif, system-ui, sans-serif";
         ctx.fillStyle = "rgba(241,245,249,0.88)";
         ctx.textAlign = "center";
-        const label = em.name.length > 16 ? em.name.slice(0, 15) + "…" : em.name;
+        const rawName = em.name || "RF Beacon";
+        const label = rawName.length > 16 ? rawName.slice(0, 15) + "…" : rawName;
         ctx.fillText(label, pt.x, pt.y - 10);
       }
     }

@@ -17,13 +17,14 @@ struct BLEObservation: Sendable {
 final class BLEScannerService: NSObject, ObservableObject {
     @Published private(set) var authorizationState: String = "Initializing"
     @Published private(set) var isScanning: Bool = false
-    @Published private(set) var packetsPerSecond: Double = 0.0
+    private(set) var packetsPerSecond: Double = 0.0
 
     var onObservation: ((BLEObservation) -> Void)?
 
     private var centralManager: CBCentralManager?
     private let queue = DispatchQueue(label: "com.beyondsight.ble", qos: .userInitiated)
     private var recentPacketTimestamps: [TimeInterval] = []
+    private var timestampHead: Int = 0
     private var shouldScanWhenPoweredOn: Bool = false
 
     override init() {
@@ -215,8 +216,14 @@ extension BLEScannerService: CBCentralManagerDelegate {
         let now = Date().timeIntervalSinceReferenceDate
         recentPacketTimestamps.append(now)
         let cutoff = now - 2.0
-        recentPacketTimestamps.removeAll { $0 < cutoff }
-        let pps = Double(recentPacketTimestamps.count) / 2.0
+        while timestampHead < recentPacketTimestamps.count && recentPacketTimestamps[timestampHead] < cutoff {
+            timestampHead += 1
+        }
+        if timestampHead > 128 {
+            recentPacketTimestamps.removeFirst(timestampHead)
+            timestampHead = 0
+        }
+        let pps = Double(recentPacketTimestamps.count - timestampHead) / 2.0
 
         let info = classifyDevice(name: peripheral.name, advertisementData: advertisementData)
         let txPower = (advertisementData[CBAdvertisementDataTxPowerLevelKey] as? NSNumber)?.doubleValue
@@ -233,8 +240,8 @@ extension BLEScannerService: CBCentralManagerDelegate {
             timestamp: now
         )
 
+        self.packetsPerSecond = pps
         DispatchQueue.main.async {
-            self.packetsPerSecond = pps
             self.onObservation?(obs)
         }
     }

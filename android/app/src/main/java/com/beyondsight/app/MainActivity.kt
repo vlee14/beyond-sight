@@ -1,6 +1,7 @@
 package com.beyondsight.app
 
 import android.Manifest
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -20,10 +21,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import java.util.Locale
 
 class MainActivity : ComponentActivity() {
     private val viewModel: BeyondSightViewModel by viewModels()
@@ -37,14 +42,22 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val perms = buildList {
+        val requiredPerms = buildList {
             add(Manifest.permission.ACCESS_FINE_LOCATION)
+            add(Manifest.permission.ACCESS_COARSE_LOCATION)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 add(Manifest.permission.BLUETOOTH_SCAN)
                 add(Manifest.permission.BLUETOOTH_CONNECT)
             }
-        }.toTypedArray()
-        permissionLauncher.launch(perms)
+        }
+        val missing = requiredPerms.filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isEmpty()) {
+            viewModel.startSensors()
+        } else {
+            permissionLauncher.launch(missing.toTypedArray())
+        }
 
         setContent {
             MaterialTheme(colorScheme = darkColorScheme(primary = Color(0xFF22D3EE))) {
@@ -52,11 +65,24 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onStart() {
+        super.onStart()
+        viewModel.resumeSensors()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        viewModel.pauseSensors()
+    }
 }
+
+private val RingRadiiMeters = floatArrayOf(2f, 4f)
+private val RingStroke = Stroke(width = 2f)
 
 @Composable
 fun BeyondSightAndroidScreen(viewModel: BeyondSightViewModel) {
-    val state by viewModel.uiState.collectAsState()
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
     var selectedTab by remember { mutableIntStateOf(0) }
 
     Scaffold(
@@ -117,7 +143,7 @@ fun BeyondSightAndroidScreen(viewModel: BeyondSightViewModel) {
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    items(state.activeLinks) { link ->
+                    items(state.activeLinks, key = { it.id }) { link ->
                         Surface(
                             color = Color(0xFF0E1624),
                             shape = RoundedCornerShape(12.dp)
@@ -132,14 +158,14 @@ fun BeyondSightAndroidScreen(viewModel: BeyondSightViewModel) {
                                 Column {
                                     Text(link.name, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                                     Text(
-                                        "${link.rssi.toInt()} dBm • (${String.format("%.1f", link.x)}m, ${String.format("%.1f", link.y)}m)",
+                                        "${link.rssi.toInt()} dBm • (${String.format(Locale.US, "%.1f", link.x)}m, ${String.format(Locale.US, "%.1f", link.y)}m)",
                                         color = Color(0xFF94A3B8),
                                         fontFamily = FontFamily.Monospace,
                                         fontSize = 11.sp
                                     )
                                 }
                                 Text(
-                                    "Z ${String.format("%.1f", link.zScore)}",
+                                    "Z ${String.format(Locale.US, "%.1f", link.zScore)}",
                                     color = if (link.zScore >= 2.5) Color(0xFFF87171) else Color(0xFF22D3EE),
                                     fontFamily = FontFamily.Monospace,
                                     fontWeight = FontWeight.Bold
@@ -158,13 +184,13 @@ private fun StatusHeader(state: RadarUiState) {
     val accent = when {
         !state.imuStationary -> Color(0xFF22D3EE)
         state.throughWallDetected -> Color(0xFFF87171)
-        state.maxIntensity >= 0.45 -> Color(0xFFFB923C)
+        state.maxIntensity >= 0.32 -> Color(0xFFFB923C)
         else -> Color(0xFF34D399)
     }
     val headline = when {
         !state.imuStationary -> if (state.stillProgress > 0.05f) "Stabilizing…" else "Set Phone Still"
         state.throughWallDetected -> "Through-Wall Motion"
-        state.maxIntensity >= 0.45 -> "Motion Detected"
+        state.maxIntensity >= 0.32 -> "Motion Detected"
         else -> "Room Quiet"
     }
 
@@ -201,12 +227,12 @@ private fun RadarCanvasCard(links: List<AnchorSummary>, isArmed: Boolean, modifi
             val scale = (minOf(size.width, size.height) * 0.42f) / 5.5f
 
             // Subtle range rings (2m & 4m)
-            for (r in listOf(2f, 4f)) {
+            for (r in RingRadiiMeters) {
                 drawCircle(
                     color = Color(0xFF22D3EE).copy(alpha = 0.12f),
                     radius = r * scale,
                     center = Offset(cx, cy),
-                    style = androidx.compose.ui.graphics.drawscope.Stroke(width = 2f)
+                    style = RingStroke
                 )
             }
 

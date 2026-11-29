@@ -14,9 +14,9 @@ an actionable RF diagnostics summary for tuning localization, baselines, and RTI
 
 import argparse
 import datetime
+import http.client
 import json
 import math
-import os
 import sys
 import urllib.error
 import urllib.request
@@ -86,8 +86,12 @@ def analyze_capture_dir(capture_dir: Path) -> None:
                 continue
             etype = evt.get("type")
             if etype == "ble":
-                eid = evt["id"]
-                ble_by_id[eid].append((evt["ts"], evt["rssi"], evt.get("still", True)))
+                eid = evt.get("id")
+                ts = evt.get("ts")
+                rssi = evt.get("rssi")
+                if eid is None or ts is None or rssi is None:
+                    continue
+                ble_by_id[eid].append((float(ts), float(rssi), evt.get("still", True)))
                 ble_meta[eid] = (evt.get("name", "?"), evt.get("vendor", "?"), evt.get("kind", "?"))
             elif etype == "arrangement":
                 arr_events.append(evt)
@@ -108,7 +112,8 @@ def analyze_capture_dir(capture_dir: Path) -> None:
                 mean = sum(rssis) / len(rssis)
                 var = sum((r - mean) ** 2 for r in rssis) / max(1, len(rssis) - 1)
                 std = math.sqrt(var)
-                span = max(0.5, pts[-1][0] - pts[0][0]) if len(pts) >= 2 else 1.0
+                ts_vals = [p[0] for p in pts]
+                span = max(0.5, max(ts_vals) - min(ts_vals)) if len(pts) >= 2 else 1.0
                 hz = len(pts) / span
                 print(f"  {name[:24]:<24} {vendor[:14]:<14} {len(pts):>5} {hz:>5.1f} {mean:>6.1f} {std:>5.2f}")
 
@@ -144,23 +149,21 @@ def main() -> int:
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     repo_root = Path(__file__).resolve().parent.parent
     out_dir = repo_root / "logs" / f"capture_{stamp}"
-    out_dir.mkdir(parents=True, exist_ok=True)
-
     try:
         print(f"Connecting to Beyond Sight on {base} ...")
         status_bytes = fetch_bytes(f"{base}/status")
-        (out_dir / "status.json").write_bytes(status_bytes)
-
         snapshot_bytes = fetch_bytes(f"{base}/snapshot")
-        (out_dir / "snapshot.json").write_bytes(snapshot_bytes)
-
         logs_bytes = fetch_bytes(f"{base}/logs")
+
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "status.json").write_bytes(status_bytes)
+        (out_dir / "snapshot.json").write_bytes(snapshot_bytes)
         (out_dir / "session_log.jsonl").write_bytes(logs_bytes)
 
         if args.clear:
             fetch_bytes(f"{base}/clear", method="POST")
             print("Cleared flight-recorder buffer on iPhone.")
-    except urllib.error.URLError as exc:
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
         print(f"ERROR: Could not reach {base}: {exc}", file=sys.stderr)
         print("Make sure Beyond Sight is open in the foreground on your iPhone and both devices are on the same Wi-Fi.", file=sys.stderr)
         return 2

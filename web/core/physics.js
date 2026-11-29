@@ -92,13 +92,16 @@ export function longestWallAlignmentAngle(floorPlan) {
 }
 
 export function createVoxelGrid(bounds, cellSize = 0.35, maxVoxels = 420) {
-  let resolved = Math.max(0.15, cellSize);
-  let cols = Math.max(4, Math.ceil(bounds.width / resolved));
-  let rows = Math.max(4, Math.ceil(bounds.height / resolved));
-  while (cols * rows > maxVoxels) {
+  const maxV = Math.max(16, maxVoxels);
+  const bw = Number.isFinite(bounds.width) ? Math.min(500, Math.max(0.5, bounds.width)) : 6;
+  const bh = Number.isFinite(bounds.height) ? Math.min(500, Math.max(0.5, bounds.height)) : 6;
+  let resolved = Math.max(0.15, Number.isFinite(cellSize) ? cellSize : 0.35);
+  let cols = Math.max(4, Math.ceil(bw / resolved));
+  let rows = Math.max(4, Math.ceil(bh / resolved));
+  while (cols * rows > maxV && (cols > 4 || rows > 4)) {
     resolved *= 1.12;
-    cols = Math.max(4, Math.ceil(bounds.width / resolved));
-    rows = Math.max(4, Math.ceil(bounds.height / resolved));
+    cols = Math.max(4, Math.ceil(bw / resolved));
+    rows = Math.max(4, Math.ceil(bh / resolved));
   }
   const centers = [];
   for (let r = 0; r < rows; r++) {
@@ -128,7 +131,9 @@ export class RFLinkProcessor {
 
   restoreBaselines(saved = []) {
     for (const item of saved) {
-      this.buffers.set(item.emitterID, {
+      const id = item.emitterId ?? item.emitterID;
+      if (!id) continue;
+      this.buffers.set(id, {
         rawTriplet: [],
         samples: [],
         baselineMean: item.baselineMean,
@@ -289,18 +294,20 @@ export class RTISolver {
       };
     }
 
-    const rx = links[0].receiverPosition;
-    const key = `${grid.columns}x${grid.rows}:${rx.x.toFixed(1)},${rx.y.toFixed(1)}:` +
-      links.map((l) => `${l.emitterID}@${l.emitterPosition.x.toFixed(1)},${l.emitterPosition.y.toFixed(1)}`).join("|");
+    // Canonicalize link order by emitterID so dynamic Z-score ranking swaps don't bust the cache
+    const ordered = [...links].sort((a, b) => String(a.emitterID).localeCompare(String(b.emitterID)));
+    const rx = ordered[0].receiverPosition;
+    const key = `${grid.columns}x${grid.rows}:${grid.origin.x.toFixed(2)},${grid.origin.y.toFixed(2)}:${grid.cellSize.toFixed(3)}|${rx.x.toFixed(1)},${rx.y.toFixed(1)}|${this.excessPathLengthMeters},${this.correlationDistanceMeters},${this.regularizationAlpha}|` +
+      ordered.map((l) => `${l.emitterID}@${l.emitterPosition.x.toFixed(1)},${l.emitterPosition.y.toFixed(1)}`).join("|");
 
     if (key !== this.cacheKey || !this.cachedPi) {
-      this.cachedPi = this._computeProjection(links, grid);
+      this.cachedPi = this._computeProjection(ordered, grid);
       this.cacheKey = key;
     }
 
     const y = new Float64Array(n);
     for (let i = 0; i < n; i++) {
-      const l = links[i];
+      const l = ordered[i];
       if (mode === "attenuation") {
         y[i] = Math.max(0, l.attenuationDB);
       } else if (mode === "variance") {
@@ -362,6 +369,22 @@ export class RTISolver {
           const taper = 0.5 * (1 + Math.cos((Math.PI * Math.max(0, excess)) / Math.max(1e-6, lambda)));
           nz[i].push([j, base * (0.35 + 0.65 * taper)]);
         }
+      }
+      if (nz[i].length === 0 && m > 0) {
+        const mx = (e.x + r.x) * 0.5;
+        const my = (e.y + r.y) * 0.5;
+        let bestJ = 0;
+        let bestD2 = Infinity;
+        for (let j = 0; j < m; j++) {
+          const dx = centers[j].x - mx;
+          const dy = centers[j].y - my;
+          const d2 = dx * dx + dy * dy;
+          if (d2 < bestD2) {
+            bestD2 = d2;
+            bestJ = j;
+          }
+        }
+        nz[i].push([bestJ, base]);
       }
     }
 

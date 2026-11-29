@@ -11,11 +11,13 @@ pub struct RTISolver {
     pub regularization_alpha: f64,
     pub detection_threshold: f64,
     cache_key: String,
+    grid_key: String,
     cached_pi: Vec<f64>,
     temporal_field: Vec<f64>,
     tracked_pos: Option<Point2D>,
     tracked_vel: Point2D,
     last_track_ts: f64,
+    last_solve_ts: Option<f64>,
     consecutive_hits: u32,
     motion_trail: Vec<Point2D>,
 }
@@ -28,11 +30,13 @@ impl Default for RTISolver {
             regularization_alpha: 0.65,
             detection_threshold: 0.32,
             cache_key: String::new(),
+            grid_key: String::new(),
             cached_pi: Vec::new(),
             temporal_field: Vec::new(),
             tracked_pos: None,
             tracked_vel: Point2D::default(),
             last_track_ts: 0.0,
+            last_solve_ts: None,
             consecutive_hits: 0,
             motion_trail: Vec::new(),
         }
@@ -40,14 +44,21 @@ impl Default for RTISolver {
 }
 
 impl RTISolver {
-    pub fn invalidate(&mut self) {
-        self.cache_key.clear();
-        self.cached_pi.clear();
+    pub fn reset_temporal_state(&mut self) {
         self.temporal_field.clear();
         self.tracked_pos = None;
         self.tracked_vel = Point2D::default();
+        self.last_track_ts = 0.0;
+        self.last_solve_ts = None;
         self.consecutive_hits = 0;
         self.motion_trail.clear();
+    }
+
+    pub fn invalidate(&mut self) {
+        self.cache_key.clear();
+        self.grid_key.clear();
+        self.cached_pi.clear();
+        self.reset_temporal_state();
     }
 
     pub fn solve(
@@ -60,7 +71,7 @@ impl RTISolver {
         let m = grid.centers.len();
         let n = links.len();
         if n == 0 || m == 0 {
-            self.consecutive_hits = 0;
+            self.reset_temporal_state();
             return RTIFrame {
                 timestamp,
                 grid,
@@ -75,9 +86,32 @@ impl RTISolver {
             };
         }
 
-        let rx = links[0].receiver_position;
-        let mut key = format!("{}x{}:{:.1},{:.1}:", grid.columns, grid.rows, rx.x, rx.y);
-        for l in links {
+        // Canonicalize link order by emitter_id so dynamic motion_z_score rank swaps
+        // never bust the Woodbury Cholesky projection cache.
+        let mut ordered: Vec<&RFLinkState> = links.iter().collect();
+        ordered.sort_by(|a, b| a.emitter_id.cmp(&b.emitter_id));
+
+        let gkey = format!(
+            "{}x{}:{:.2},{:.2}:{:.3}",
+            grid.columns, grid.rows, grid.origin.x, grid.origin.y, grid.cell_size
+        );
+        if gkey != self.grid_key {
+            self.grid_key = gkey.clone();
+            self.temporal_field.clear();
+            self.last_solve_ts = None;
+        }
+
+        let rx = ordered[0].receiver_position;
+        let mut key = format!(
+            "{}|{:.1},{:.1}|{:.2},{:.2},{:.2}|",
+            gkey,
+            rx.x,
+            rx.y,
+            self.excess_path_length_meters,
+            self.correlation_distance_meters,
+            self.regularization_alpha
+        );
+        for l in &ordered {
             key.push_str(&format!(
                 "{}@{:.1},{:.1}|",
                 l.emitter_id, l.emitter_position.x, l.emitter_position.y
@@ -85,23 +119,20 @@ impl RTISolver {
         }
 
         if key != self.cache_key || self.cached_pi.len() != m * n {
-            self.cached_pi = self.compute_projection(links, &grid);
+            self.cached_pi = self.compute_projection(&ordered, &grid);
             self.cache_key = key;
-            if self.temporal_field.len() != m {
-                self.temporal_field.clear();
-            }
         }
 
         // 1. Measurement vector weighted by packet-rate confidence
         let mut y = vec![0.0; n];
-        for (i, l) in links.iter().enumerate() {
+        for (i, l) in ordered.iter().enumerate() {
             let conf = (l.packet_rate_hz / 1.2).clamp(0.4, 1.0);
             let raw = match mode {
                 "attenuation" => l.attenuation_db.max(0.0),
                 "variance" => l.rolling_variance.sqrt().max(0.0),
                 _ => 0.55 * l.attenuation_db.max(0.0) + 0.45 * (l.rolling_variance.sqrt() * 1.4).max(0.0),
             };
-            y[i] = raw * conf;
+            y[i] = if raw.is_finite() { raw * conf } else { 0.0 };
         }
 
         let mut raw_values = vec![0.0; m];
@@ -117,16 +148,28 @@ impl RTISolver {
         // 2. 3x3 separable Gaussian spatial smoothing for continuous thermal contours
         let smoothed = gaussian_smooth_2d(&raw_values, grid.columns, grid.rows);
 
-        // 3. Asymmetric temporal phosphor filter (fast attack 0.48, smooth decay 0.22)
+        // 3. Frame-rate-invariant asymmetric temporal phosphor filter
+        // (tau_attack = 0.30s -> ~0.48 at 5Hz, tau_decay = 0.80s -> ~0.22 at 5Hz)
+        let dt_solve = self
+            .last_solve_ts
+            .map(|prev| timestamp - prev)
+            .filter(|dt| dt.is_finite());
+        let is_duplicate_ts = dt_solve.map_or(false, |dt| dt.abs() <= 1e-4);
+
         if self.temporal_field.len() != m {
-            self.temporal_field = smoothed.clone();
-        } else {
+            self.temporal_field = smoothed;
+            self.last_solve_ts = Some(timestamp);
+        } else if !is_duplicate_ts {
+            let dt = dt_solve.unwrap_or(0.2).clamp(0.01, 2.0);
+            let alpha_attack = 1.0 - (-dt / 0.30).exp();
+            let alpha_decay = 1.0 - (-dt / 0.80).exp();
             for i in 0..m {
                 let target = smoothed[i];
                 let prev = self.temporal_field[i];
-                let alpha = if target > prev { 0.48 } else { 0.22 };
+                let alpha = if target > prev { alpha_attack } else { alpha_decay };
                 self.temporal_field[i] = prev + alpha * (target - prev);
             }
+            self.last_solve_ts = Some(timestamp);
         }
 
         let mut max_val = 0.0;
@@ -141,46 +184,57 @@ impl RTISolver {
         // 4. Sub-voxel weighted centroid + Alpha-Beta Kalman smoother + 2-frame confirmation
         let mut confirmed_peak: Option<Point2D> = None;
         if let Some(idx) = max_idx.filter(|_| max_val >= self.detection_threshold) {
-            self.consecutive_hits = (self.consecutive_hits + 1).min(100);
-            let sub_pt = subvoxel_centroid(&self.temporal_field, &grid, idx);
+            if !is_duplicate_ts || self.tracked_pos.is_none() {
+                self.consecutive_hits = (self.consecutive_hits + 1).min(100);
+                let sub_pt = subvoxel_centroid(&self.temporal_field, &grid, idx);
 
-            let dt = (timestamp - self.last_track_ts).clamp(0.05, 1.5);
-            self.last_track_ts = timestamp;
+                let raw_dt = if self.last_track_ts > 0.0 {
+                    timestamp - self.last_track_ts
+                } else {
+                    0.2
+                };
+                let dt = if raw_dt.is_finite() { raw_dt.clamp(0.016, 1.5) } else { 0.2 };
+                self.last_track_ts = timestamp;
 
-            let smoothed_pt = if let Some(prev) = self.tracked_pos {
-                let pred_x = prev.x + self.tracked_vel.x * dt;
-                let pred_y = prev.y + self.tracked_vel.y * dt;
-                let rx_err = sub_pt.x - pred_x;
-                let ry_err = sub_pt.y - pred_y;
-                let alpha_k = 0.42;
-                let beta_k = 0.14;
-                let nx = pred_x + alpha_k * rx_err;
-                let ny = pred_y + alpha_k * ry_err;
-                self.tracked_vel = Point2D::new(
-                    (self.tracked_vel.x + (beta_k / dt) * rx_err).clamp(-2.0, 2.0),
-                    (self.tracked_vel.y + (beta_k / dt) * ry_err).clamp(-2.0, 2.0),
-                );
-                Point2D::new(nx, ny)
-            } else {
-                self.tracked_vel = Point2D::default();
-                sub_pt
-            };
-            self.tracked_pos = Some(smoothed_pt);
+                let smoothed_pt = if let Some(prev) = self.tracked_pos {
+                    let pred_x = prev.x + self.tracked_vel.x * dt;
+                    let pred_y = prev.y + self.tracked_vel.y * dt;
+                    let rx_err = sub_pt.x - pred_x;
+                    let ry_err = sub_pt.y - pred_y;
+                    let alpha_k = 1.0 - (-dt / 0.36).exp();
+                    let beta_k = (alpha_k * 0.33).clamp(0.02, 0.25);
+                    let nx = pred_x + alpha_k * rx_err;
+                    let ny = pred_y + alpha_k * ry_err;
+                    self.tracked_vel = Point2D::new(
+                        (self.tracked_vel.x + (beta_k / dt) * rx_err).clamp(-2.0, 2.0),
+                        (self.tracked_vel.y + (beta_k / dt) * ry_err).clamp(-2.0, 2.0),
+                    );
+                    Point2D::new(nx, ny)
+                } else {
+                    self.tracked_vel = Point2D::default();
+                    sub_pt
+                };
+                self.tracked_pos = Some(smoothed_pt);
+            }
 
-            if self.consecutive_hits >= 2 || max_val >= self.detection_threshold * 1.6 {
-                confirmed_peak = Some(smoothed_pt);
-                let should_append = self
-                    .motion_trail
-                    .last()
-                    .map_or(true, |last| last.distance(smoothed_pt) >= 0.08);
-                if should_append {
-                    self.motion_trail.push(smoothed_pt);
-                    if self.motion_trail.len() > 18 {
-                        self.motion_trail.remove(0);
+            if let Some(pt) = self.tracked_pos {
+                if self.consecutive_hits >= 2 || max_val >= self.detection_threshold * 1.6 {
+                    confirmed_peak = Some(pt);
+                    if !is_duplicate_ts {
+                        let should_append = self
+                            .motion_trail
+                            .last()
+                            .map_or(true, |last| last.distance(pt) >= 0.08);
+                        if should_append {
+                            self.motion_trail.push(pt);
+                            if self.motion_trail.len() > 18 {
+                                self.motion_trail.remove(0);
+                            }
+                        }
                     }
                 }
             }
-        } else {
+        } else if !is_duplicate_ts {
             self.consecutive_hits = self.consecutive_hits.saturating_sub(1);
             if self.consecutive_hits == 0 {
                 self.tracked_pos = None;
@@ -215,7 +269,7 @@ impl RTISolver {
         }
     }
 
-    fn compute_projection(&self, links: &[RFLinkState], grid: &VoxelGrid) -> Vec<f64> {
+    fn compute_projection(&self, links: &[&RFLinkState], grid: &VoxelGrid) -> Vec<f64> {
         let n = links.len();
         let m = grid.centers.len();
         let centers = &grid.centers;
@@ -241,7 +295,7 @@ impl RTISolver {
                 if let Some((best_j, _)) = centers
                     .iter()
                     .enumerate()
-                    .min_by(|(_, a), (_, b)| a.squared_distance(mid).partial_cmp(&b.squared_distance(mid)).unwrap())
+                    .min_by(|(_, a), (_, b)| a.squared_distance(mid).total_cmp(&b.squared_distance(mid)))
                 {
                     nz[i].push((best_j, base));
                 }

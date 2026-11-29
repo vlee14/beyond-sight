@@ -7,6 +7,13 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   rust-core-and-wasm:
     name: Rust Core Tests & WebAssembly Build
@@ -23,12 +30,18 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
 
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core/beyond-sight-core
+
       - name: Run Rust beyond-sight-core unit tests
         working-directory: core/beyond-sight-core
         run: cargo test --verbose
 
       - name: Install wasm-pack
-        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+        run: |
+          set -euo pipefail
+          curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
 
       - name: Build WebAssembly package for Beyond Sight Studio
         working-directory: core/beyond-sight-core
@@ -56,9 +69,14 @@ jobs:
         with:
           targets: aarch64-apple-ios
 
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core/beyond-sight-core
+
       - name: Build Rust Core & generate Swift UniFFI XCFramework
         working-directory: core/beyond-sight-core
         run: |
+          rm -rf ../../ios/GeneratedCore
           cargo build --release
           cargo build --release --target aarch64-apple-ios
           mkdir -p ../../ios/GeneratedCore/headers
@@ -101,6 +119,7 @@ jobs:
       - name: Package unsigned BeyondSight.ipa
         working-directory: ios
         run: |
+          rm -rf dist BeyondSight.ipa
           mkdir -p dist/Payload
           cp -R build/Build/Products/Release-iphoneos/BeyondSight.app dist/Payload/
           cd dist
@@ -135,7 +154,9 @@ jobs:
       - name: Locate Android SDK & NDK (preinstalled on ubuntu-latest)
         id: setup-ndk
         run: |
-          echo "ANDROID_HOME=${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export ANDROID_HOME
+          echo "ANDROID_HOME=${ANDROID_HOME}"
           if [ -n "${ANDROID_NDK_LATEST_HOME:-}" ] && [ -d "$ANDROID_NDK_LATEST_HOME" ]; then
             echo "ndk-path=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_OUTPUT"
           elif [ -n "${ANDROID_NDK_HOME:-}" ] && [ -d "$ANDROID_NDK_HOME" ]; then
@@ -151,6 +172,10 @@ jobs:
           targets: |
             aarch64-linux-android
             x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core/beyond-sight-core
 
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked

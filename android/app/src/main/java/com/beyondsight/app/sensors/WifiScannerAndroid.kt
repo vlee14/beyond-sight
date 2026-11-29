@@ -8,23 +8,29 @@ import android.content.IntentFilter
 import android.net.wifi.WifiManager
 import android.os.Handler
 import android.os.Looper
+import androidx.core.content.ContextCompat
 
 /**
  * Android passive multi-AP Wi-Fi RSSI scanner.
- * Unlike iOS, stock Android exposes surrounding 2.4 GHz & 5 GHz Wi-Fi AP RSSI via WifiManager,
- * feeding true multi-router Wi-Fi signals into the shared Rust BeyondSightEngine alongside BLE!
+ * Deduplicates cached Android scan results via `ScanResult.timestamp` (µs since boot)
+ * and respects Android 9+ foreground scan throttling (4 scans / 2 min).
  */
 class WifiScannerAndroid(
-    private val context: Context,
+    context: Context,
     private val onObservation: (RfObservation) -> Unit
 ) {
-    private val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+    private val appContext = context.applicationContext
+    private val wifiManager = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
     private val handler = Handler(Looper.getMainLooper())
+    private val lastSeenTimestampUs = HashMap<String, Long>()
     private var running = false
 
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context?, intent: Intent?) {
-            emitCachedScanResults()
+            val updated = intent?.getBooleanExtra(WifiManager.EXTRA_RESULTS_UPDATED, false) ?: false
+            if (updated) {
+                emitFreshScanResults()
+            }
         }
     }
 
@@ -32,10 +38,10 @@ class WifiScannerAndroid(
         @Suppress("DEPRECATION")
         override fun run() {
             if (!running) return
-            emitCachedScanResults()
+            emitFreshScanResults()
             runCatching { wifiManager?.startScan() }
-            // Android throttles active scans (~4 per 2 min in foreground), so read cached results every 5s.
-            handler.postDelayed(this, 5000L)
+            // Pace active scans to 30s (4 scans / 2 min Android 9+ foreground limit).
+            handler.postDelayed(this, 30_000L)
         }
     }
 
@@ -43,7 +49,12 @@ class WifiScannerAndroid(
         if (running || wifiManager == null) return
         running = true
         runCatching {
-            context.registerReceiver(receiver, IntentFilter(WifiManager.SCAN_RESULTS_AVAILABLE_ACTION))
+            ContextCompat.registerReceiver(
+                appContext,
+                receiver,
+                IntentFilter(WifiManager.SCAN_RESULTS_AVAILABLE_ACTION),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
         }
         handler.post(pollRunnable)
     }
@@ -52,18 +63,23 @@ class WifiScannerAndroid(
         if (!running) return
         running = false
         handler.removeCallbacks(pollRunnable)
-        runCatching { context.unregisterReceiver(receiver) }
+        runCatching { appContext.unregisterReceiver(receiver) }
     }
 
     @SuppressLint("MissingPermission")
     @Suppress("DEPRECATION")
-    private fun emitCachedScanResults() {
+    private fun emitFreshScanResults() {
         val results = runCatching { wifiManager?.scanResults }.getOrNull() ?: return
         val nowSec = System.currentTimeMillis() / 1000.0
         for (ap in results) {
             val rssi = ap.level.toDouble()
             if (rssi >= 0.0 || rssi <= -115.0) continue
             val bssid = ap.BSSID ?: continue
+            val tsUs = ap.timestamp
+            val prevUs = lastSeenTimestampUs[bssid] ?: 0L
+            if (tsUs <= prevUs) continue
+            lastSeenTimestampUs[bssid] = tsUs
+
             val ssid = ap.SSID?.takeIf { it.isNotBlank() } ?: "Wi-Fi ${bssid.takeLast(5)}"
             val band = if (ap.frequency >= 5000) "5 GHz Wi-Fi" else "2.4 GHz Wi-Fi"
             onObservation(

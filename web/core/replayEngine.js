@@ -28,6 +28,7 @@ export class ReplayEngine {
     this.solver = new RTISolver();
     this.emitterMap = new Map();
     this.receiverPosition = { x: 0, y: 0 };
+    this.phoneStationary = true;
 
     // Live-tunable parameters
     this.params = {
@@ -42,6 +43,7 @@ export class ReplayEngine {
   load(snapshot, jsonlText) {
     this.snapshot = snapshot;
     this.receiverPosition = snapshot?.receiverPosition || { x: 0, y: 0 };
+    this.phoneStationary = true;
     this.bleEvents = [];
 
     for (const raw of (jsonlText || "").split(/\r?\n/)) {
@@ -49,7 +51,16 @@ export class ReplayEngine {
       if (!line) continue;
       try {
         const evt = JSON.parse(line);
-        if (evt.type === "ble") this.bleEvents.push(evt);
+        if (
+          evt.type === "ble" &&
+          typeof evt.id === "string" &&
+          Number.isFinite(evt.ts) &&
+          Number.isFinite(evt.rssi) &&
+          Number.isFinite(evt.rxX) &&
+          Number.isFinite(evt.rxY)
+        ) {
+          this.bleEvents.push(evt);
+        }
       } catch {
         // skip malformed line
       }
@@ -65,20 +76,29 @@ export class ReplayEngine {
     }
     // Warm up 5s of BLE history so anchors, Hampel filter, and oscilloscope are live immediately
     const warmStart = this.tEnd > this.tStart ? Math.min(this.tEnd, this.tStart + 5.0) : this.tStart;
-    this.seek(warmStart);
+    this.seek(warmStart, true);
   }
 
   updateParams(partial) {
+    const needsReingest =
+      (partial.useMedian3 !== undefined && partial.useMedian3 !== this.params.useMedian3) ||
+      (partial.minRSSI !== undefined && partial.minRSSI !== this.params.minRSSI) ||
+      (partial.noiseFloorDB !== undefined && partial.noiseFloorDB !== this.params.noiseFloorDB);
     Object.assign(this.params, partial);
     this.processor.useMedian3 = this.params.useMedian3;
     this.processor.noiseFloorDB = this.params.noiseFloorDB;
-    this.solver.invalidate();
-    const target = this.currentTime;
-    this.seek(target);
+    if (needsReingest) {
+      this.solver.invalidate();
+      this.seek(this.currentTime, true);
+    }
   }
 
-  seek(targetTime) {
+  seek(targetTime, forceReset = false) {
     const clamped = Math.max(this.tStart, Math.min(this.tEnd, targetTime));
+    if (!forceReset && clamped >= this.currentTime && (this.wasmEngine || this.emitterMap.size > 0)) {
+      return this.advanceTo(clamped);
+    }
+
     const fpBounds = floorPlanBounds(this.snapshot?.floorPlan, 2.5);
     const normalizedEmitters = (this.snapshot?.emitters || []).map((em) => {
       let pos = em.position ? { ...em.position } : null;
@@ -139,33 +159,32 @@ export class ReplayEngine {
       useMedian3: this.params.useMedian3,
       noiseFloorDB: this.params.noiseFloorDB
     });
-    if (this.snapshot?.baselines) {
-      this.processor.restoreBaselines(this.snapshot.baselines);
+    if (normalizedBaselines.length) {
+      this.processor.restoreBaselines(normalizedBaselines);
     }
     this.solver.invalidate();
 
     this.emitterMap.clear();
     for (const em of this.snapshot?.emitters || []) {
-      // Softly clamp legacy unclamped positions from older captures into apartment vicinity
       let pos = em.position ? { ...em.position } : null;
       if (pos) {
         pos.x = Math.max(fpBounds.minX, Math.min(fpBounds.maxX, pos.x));
         pos.y = Math.max(fpBounds.minY, Math.min(fpBounds.maxY, pos.y));
       }
-      this.emitterMap.set(em.id, { ...em, position: pos, sampleCount: 0 });
+      this.emitterMap.set(em.id, { ...em, mobility: "Stationary", position: pos, sampleCount: 0 });
     }
 
     this.cursor = 0;
     this.currentTime = this.tStart;
-    this.advanceTo(clamped);
+    this.phoneStationary = true;
+    return this.advanceTo(clamped);
   }
 
   advanceBy(deltaSeconds) {
     if (this.tEnd <= this.tStart) return this.evaluate();
-    let next = this.currentTime + deltaSeconds;
+    const next = this.currentTime + deltaSeconds;
     if (next > this.tEnd) {
-      this.seek(this.tStart);
-      next = this.tStart;
+      return this.seek(this.tStart, true);
     }
     return this.advanceTo(next);
   }
@@ -175,6 +194,7 @@ export class ReplayEngine {
     while (this.cursor < this.bleEvents.length && this.bleEvents[this.cursor].ts <= this.currentTime) {
       const evt = this.bleEvents[this.cursor++];
       this.receiverPosition = { x: evt.rxX, y: evt.rxY };
+      this.phoneStationary = evt.still !== false;
       if (this.wasmEngine) {
         this.wasmEngine.set_receiver_position(evt.rxX, evt.rxY);
         this.wasmEngine.ingest_sample(
@@ -186,16 +206,30 @@ export class ReplayEngine {
           evt.tx ?? -59.0,
           evt.tx !== undefined && evt.tx !== null,
           evt.ts,
-          evt.still !== false
+          this.phoneStationary
         );
       } else {
         let em = this.emitterMap.get(evt.id);
-        if (em) {
-          em.lastRSSI = evt.rssi;
-          em.lastSeenTs = evt.ts;
-          em.sampleCount += 1;
+        if (!em) {
+          em = {
+            id: evt.id,
+            name: evt.name || "RF Beacon",
+            vendor: evt.vendor || "Unknown",
+            kind: evt.kind || "RF Beacon",
+            position: { x: evt.rxX + 1.5, y: evt.rxY },
+            isStationaryAnchor: evt.rssi >= -76,
+            isUserLocked: false,
+            mobility: "Stationary",
+            lastRSSI: evt.rssi,
+            lastSeenTs: evt.ts,
+            sampleCount: 0
+          };
+          this.emitterMap.set(evt.id, em);
         }
-        this.processor.ingest(evt.id, evt.rssi, evt.ts, evt.still !== false);
+        em.lastRSSI = evt.rssi;
+        em.lastSeenTs = evt.ts;
+        em.sampleCount += 1;
+        this.processor.ingest(evt.id, evt.rssi, evt.ts, this.phoneStationary);
       }
     }
     return this.evaluate();
@@ -223,7 +257,7 @@ export class ReplayEngine {
 
   evaluate() {
     if (this.wasmEngine) {
-      const payload = JSON.parse(this.wasmEngine.tick_rti_json(this.params.rtiMode, this.currentTime, true));
+      const payload = JSON.parse(this.wasmEngine.tick_rti_json(this.params.rtiMode, this.currentTime, this.phoneStationary));
       const links = (payload.activeLinks || []).map((l) => ({
         ...l,
         emitterID: l.emitterID ?? l.emitterId,
@@ -242,6 +276,7 @@ export class ReplayEngine {
         emitters,
         links,
         rtiFrame: payload.rtiFrame,
+        isArmed: this.phoneStationary,
         currentTime: this.currentTime,
         duration: Math.max(0, this.tEnd - this.tStart),
         elapsed: Math.max(0, this.currentTime - this.tStart)

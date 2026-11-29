@@ -36,6 +36,11 @@ struct RoomPlanCaptureView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: RoomCaptureView, context: Context) {
+        context.coordinator.updateCallbacks(
+            onPoseSample: onPoseSample,
+            onFloorPlanCaptured: onFloorPlanCaptured,
+            onError: onError
+        )
         if isScanning {
             context.coordinator.startSession()
         } else {
@@ -57,6 +62,17 @@ final class BeyondSightRoomCaptureCoordinator: NSObject, RoomCaptureViewDelegate
     private weak var captureView: RoomCaptureView?
     private var poseTimer: Timer?
     private var sessionActive: Bool = false
+    private var isCancelled: Bool = false
+
+    func updateCallbacks(
+        onPoseSample: @escaping (Point2D, Double) -> Void,
+        onFloorPlanCaptured: @escaping (FloorPlan) -> Void,
+        onError: @escaping (String) -> Void
+    ) {
+        self.onPoseSample = onPoseSample
+        self.onFloorPlanCaptured = onFloorPlanCaptured
+        self.onError = onError
+    }
 
     init(
         onPoseSample: @escaping (Point2D, Double) -> Void,
@@ -107,6 +123,7 @@ final class BeyondSightRoomCaptureCoordinator: NSObject, RoomCaptureViewDelegate
     }
 
     func teardown() {
+        isCancelled = true
         poseTimer?.invalidate()
         poseTimer = nil
         if sessionActive {
@@ -118,6 +135,7 @@ final class BeyondSightRoomCaptureCoordinator: NSObject, RoomCaptureViewDelegate
     // MARK: - RoomCaptureViewDelegate
 
     func captureView(shouldPresent roomDataForProcessing: CapturedRoomData, error: (any Error)?) -> Bool {
+        if isCancelled { return false }
         if let error {
             DispatchQueue.main.async {
                 self.onError?(error.localizedDescription)
@@ -128,6 +146,7 @@ final class BeyondSightRoomCaptureCoordinator: NSObject, RoomCaptureViewDelegate
     }
 
     func captureView(didPresent processedResult: CapturedRoom, error: (any Error)?) {
+        if isCancelled { return }
         if let error {
             DispatchQueue.main.async {
                 self.onError?(error.localizedDescription)
@@ -136,6 +155,7 @@ final class BeyondSightRoomCaptureCoordinator: NSObject, RoomCaptureViewDelegate
         }
         let plan = convertCapturedRoom(processedResult)
         DispatchQueue.main.async {
+            guard !self.isCancelled else { return }
             self.onFloorPlanCaptured?(plan)
         }
     }

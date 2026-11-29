@@ -5,6 +5,7 @@ struct TrackState {
     reference_mean: f64,
     shifted_since: Option<f64>,
     high_variance_since: Option<f64>,
+    calm_since: Option<f64>,
     recent_samples: Vec<(f64, f64)>,
 }
 
@@ -31,10 +32,22 @@ impl EmitterArrangementTracker {
         self.states.clear();
     }
 
+    pub fn prune_stale(&mut self, now: f64, max_age: f64) {
+        self.states.retain(|_, st| {
+            st.recent_samples
+                .last()
+                .map_or(false, |&(ts, _)| (now - ts) <= max_age)
+        });
+    }
+
     pub fn seed_baseline(&mut self, emitter_id: &str, mean: f64) {
+        if !mean.is_finite() {
+            return;
+        }
         if let Some(st) = self.states.get_mut(emitter_id) {
             st.reference_mean = mean;
             st.shifted_since = None;
+            st.calm_since = None;
         } else {
             self.states.insert(
                 emitter_id.to_string(),
@@ -42,6 +55,7 @@ impl EmitterArrangementTracker {
                     reference_mean: mean,
                     shifted_since: None,
                     high_variance_since: None,
+                    calm_since: None,
                     recent_samples: Vec::new(),
                 },
             );
@@ -56,7 +70,7 @@ impl EmitterArrangementTracker {
         timestamp: f64,
         phone_stationary: bool,
     ) -> Option<ArrangementUpdate> {
-        if !phone_stationary || !(rssi > -115.0 && rssi < 0.0) {
+        if !phone_stationary || emitter.is_user_locked || !(rssi > -115.0 && rssi < 0.0) || !timestamp.is_finite() {
             return None;
         }
 
@@ -67,6 +81,7 @@ impl EmitterArrangementTracker {
                 reference_mean: rssi,
                 shifted_since: None,
                 high_variance_since: None,
+                calm_since: None,
                 recent_samples: Vec::new(),
             });
 
@@ -90,6 +105,7 @@ impl EmitterArrangementTracker {
         let shift_db = mean - st.reference_mean;
 
         if std_dev >= self.active_motion_std_threshold_db {
+            st.calm_since = None;
             let since = *st.high_variance_since.get_or_insert(timestamp);
             if timestamp - since >= 6.0 {
                 st.shifted_since = None;
@@ -109,6 +125,7 @@ impl EmitterArrangementTracker {
         }
 
         if shift_db.abs() >= self.relocation_threshold_db {
+            st.calm_since = None;
             let since = *st.shifted_since.get_or_insert(timestamp);
             if timestamp - since >= self.relocation_hold_seconds {
                 let updated_pos = estimate_relocated_position(emitter, receiver, shift_db);
@@ -124,15 +141,21 @@ impl EmitterArrangementTracker {
             }
         } else {
             st.shifted_since = None;
-            if emitter.mobility == "Moving" && std_dev < 2.2 {
-                st.reference_mean = mean;
-                return Some(ArrangementUpdate {
-                    emitter_id: emitter.id.clone(),
-                    mobility: "Stationary".to_string(),
-                    updated_position: None,
-                    new_baseline_mean: Some(mean),
-                    reason: "Device settled".to_string(),
-                });
+            if (emitter.mobility == "Moving" || emitter.mobility == "Relocated") && std_dev < 2.2 {
+                let since = *st.calm_since.get_or_insert(timestamp);
+                if timestamp - since >= 5.0 {
+                    st.reference_mean = mean;
+                    st.calm_since = None;
+                    return Some(ArrangementUpdate {
+                        emitter_id: emitter.id.clone(),
+                        mobility: "Stationary".to_string(),
+                        updated_position: None,
+                        new_baseline_mean: Some(mean),
+                        reason: "Device settled".to_string(),
+                    });
+                }
+            } else {
+                st.calm_since = None;
             }
         }
 

@@ -21,11 +21,60 @@ export class RadarCanvasRenderer {
     this.dragging = false;
     this.lastMouse = null;
     this.enabled = false;
+    this._cssW = 800;
+    this._cssH = 600;
+    this._cachedPlan = null;
+    this._planMeta = null;
+    this._heatSprites = this._createHeatSprites();
+    this._bindResize();
     this._bindInteractions();
+  }
+
+  _createHeatSprites() {
+    const colors = {
+      cyan: "34,211,238",
+      orange: "251,146,60",
+      red: "248,113,113"
+    };
+    const out = {};
+    for (const [key, rgb] of Object.entries(colors)) {
+      const c = document.createElement("canvas");
+      c.width = 64;
+      c.height = 64;
+      const g = c.getContext("2d");
+      const grad = g.createRadialGradient(32, 32, 1, 32, 32, 32);
+      grad.addColorStop(0, `rgba(${rgb},1)`);
+      grad.addColorStop(1, `rgba(${rgb},0)`);
+      g.fillStyle = grad;
+      g.fillRect(0, 0, 64, 64);
+      out[key] = c;
+    }
+    return out;
+  }
+
+  _bindResize() {
+    const updateSize = () => {
+      const rect = this.canvas.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        this._cssW = Math.max(200, Math.floor(rect.width));
+        this._cssH = Math.max(200, Math.floor(rect.height));
+      }
+    };
+    updateSize();
+    if (typeof ResizeObserver !== "undefined") {
+      this._ro = new ResizeObserver(updateSize);
+      this._ro.observe(this.canvas);
+    } else {
+      window.addEventListener("resize", updateSize);
+    }
   }
 
   setEnabled(enabled) {
     this.enabled = enabled;
+    if (!enabled) {
+      this.dragging = false;
+      this.lastMouse = null;
+    }
   }
 
   resetView() {
@@ -93,10 +142,9 @@ export class RadarCanvasRenderer {
       nowMs = performance.now()
     } = state;
 
-    const rect = this.canvas.getBoundingClientRect();
     const dpr = window.devicePixelRatio || 1;
-    const w = Math.max(200, Math.floor(rect.width));
-    const h = Math.max(200, Math.floor(rect.height));
+    const w = this._cssW;
+    const h = this._cssH;
     if (this.canvas.width !== Math.floor(w * dpr) || this.canvas.height !== Math.floor(h * dpr)) {
       this.canvas.width = Math.floor(w * dpr);
       this.canvas.height = Math.floor(h * dpr);
@@ -113,45 +161,56 @@ export class RadarCanvasRenderer {
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, w, h);
 
-    // Compute horizontal wall alignment transform
-    const angle = longestWallAlignmentAngle(floorPlan);
-    const cosA = Math.cos(angle);
-    const sinA = Math.sin(angle);
-
-    const rawXs = [], rawYs = [];
-    for (const wall of floorPlan?.walls || []) {
-      rawXs.push(wall.start.x, wall.end.x);
-      rawYs.push(wall.start.y, wall.end.y);
+    // Cache horizontal wall alignment & bounds by floorPlan reference
+    const wallCount = floorPlan?.walls?.length || 0;
+    if (this._cachedPlan !== floorPlan || this._planMeta?.wallCount !== wallCount) {
+      const angle = longestWallAlignmentAngle(floorPlan);
+      const cosA = Math.cos(angle);
+      const sinA = Math.sin(angle);
+      let rawMinX = Infinity, rawMaxX = -Infinity, rawMinY = Infinity, rawMaxY = -Infinity;
+      for (const wall of floorPlan?.walls || []) {
+        rawMinX = Math.min(rawMinX, wall.start.x, wall.end.x);
+        rawMaxX = Math.max(rawMaxX, wall.start.x, wall.end.x);
+        rawMinY = Math.min(rawMinY, wall.start.y, wall.end.y);
+        rawMaxY = Math.max(rawMaxY, wall.start.y, wall.end.y);
+      }
+      const hasWalls = Number.isFinite(rawMinX);
+      const pivot = hasWalls
+        ? { x: (rawMinX + rawMaxX) * 0.5, y: (rawMinY + rawMaxY) * 0.5 }
+        : null;
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      if (hasWalls) {
+        const rotP = (pt) => {
+          const dx = pt.x - pivot.x, dy = pt.y - pivot.y;
+          return { x: pivot.x + dx * cosA - dy * sinA, y: pivot.y + dx * sinA + dy * cosA };
+        };
+        for (const wall of floorPlan.walls) {
+          const a = rotP(wall.start), b = rotP(wall.end);
+          minX = Math.min(minX, a.x, b.x); maxX = Math.max(maxX, a.x, b.x);
+          minY = Math.min(minY, a.y, b.y); maxY = Math.max(maxY, a.y, b.y);
+        }
+        for (const o of floorPlan.objects || []) {
+          const c = rotP(o.center);
+          minX = Math.min(minX, c.x); maxX = Math.max(maxX, c.x);
+          minY = Math.min(minY, c.y); maxY = Math.max(maxY, c.y);
+        }
+      }
+      this._cachedPlan = floorPlan;
+      this._planMeta = { wallCount, angle, cosA, sinA, hasWalls, pivot, minX, maxX, minY, maxY };
     }
-    const pivot = rawXs.length
-      ? { x: (Math.min(...rawXs) + Math.max(...rawXs)) * 0.5, y: (Math.min(...rawYs) + Math.max(...rawYs)) * 0.5 }
-      : receiverPosition;
 
+    const { angle, cosA, sinA, hasWalls } = this._planMeta;
+    const pivot = hasWalls ? this._planMeta.pivot : receiverPosition;
     const rot = (pt) => {
       const dx = pt.x - pivot.x, dy = pt.y - pivot.y;
       return { x: pivot.x + dx * cosA - dy * sinA, y: pivot.y + dx * sinA + dy * cosA };
     };
 
-    const dxs = [], dys = [];
-    if (floorPlan?.walls?.length) {
-      for (const wall of floorPlan.walls) {
-        const a = rot(wall.start), b = rot(wall.end);
-        dxs.push(a.x, b.x); dys.push(a.y, b.y);
-      }
-      for (const o of floorPlan.objects || []) {
-        const c = rot(o.center);
-        dxs.push(c.x); dys.push(c.y);
-      }
-    } else {
-      const r = rot(receiverPosition);
-      dxs.push(r.x - 3, r.x + 3); dys.push(r.y - 3, r.y + 3);
-    }
-
     const padM = 0.85;
-    const minX = (dxs.length ? Math.min(...dxs) : -3) - padM;
-    const maxX = (dxs.length ? Math.max(...dxs) : 3) + padM;
-    const minY = (dys.length ? Math.min(...dys) : -3) - padM;
-    const maxY = (dys.length ? Math.max(...dys) : 3) + padM;
+    const minX = (hasWalls ? this._planMeta.minX : receiverPosition.x - 3) - padM;
+    const maxX = (hasWalls ? this._planMeta.maxX : receiverPosition.x + 3) + padM;
+    const minY = (hasWalls ? this._planMeta.minY : receiverPosition.y - 3) - padM;
+    const maxY = (hasWalls ? this._planMeta.maxY : receiverPosition.y + 3) + padM;
     const bw = Math.max(1, maxX - minX);
     const bh = Math.max(1, maxY - minY);
 
@@ -193,36 +252,40 @@ export class RadarCanvasRenderer {
     ctx.lineWidth = 1.5;
     ctx.stroke();
 
-    // 3. Glowing RTI Heatmap
-    if (isArmed && rtiFrame && rtiFrame.values?.length) {
+    // 3. Glowing RTI Heatmap (using pre-baked radial sprites instead of per-voxel gradients)
+    if (isArmed && rtiFrame && rtiFrame.values?.length && rtiFrame.grid?.centers?.length) {
       const normDenom = Math.max(0.75, rtiFrame.maxIntensity || 0.75);
-      const rad = rtiFrame.grid.cellSize * scale * 1.25;
-      for (let i = 0; i < rtiFrame.values.length; i++) {
+      const rad = (rtiFrame.grid.cellSize || 0.35) * scale * 1.25;
+      const diam = rad * 2;
+      const count = Math.min(rtiFrame.values.length, rtiFrame.grid.centers.length);
+      for (let i = 0; i < count; i++) {
         const v = rtiFrame.values[i];
         if (v < 0.14) continue;
+        const center = rtiFrame.grid.centers[i];
+        if (!center) continue;
         const t = Math.min(1, v / normDenom);
-        const pt = toScreen(rtiFrame.grid.centers[i]);
-        const grad = ctx.createRadialGradient(pt.x, pt.y, 1, pt.x, pt.y, rad);
-        const rgb = t < 0.45 ? "34,211,238" : t < 0.75 ? "251,146,60" : "248,113,113";
-        grad.addColorStop(0, `rgba(${rgb},${0.16 + 0.42 * t})`);
-        grad.addColorStop(1, `rgba(${rgb},0)`);
-        ctx.fillStyle = grad;
-        ctx.beginPath();
-        ctx.arc(pt.x, pt.y, rad, 0, Math.PI * 2);
-        ctx.fill();
+        const pt = toScreen(center);
+        const sprite = t < 0.45 ? this._heatSprites.cyan : t < 0.75 ? this._heatSprites.orange : this._heatSprites.red;
+        ctx.globalAlpha = 0.16 + 0.42 * t;
+        ctx.drawImage(sprite, pt.x - rad, pt.y - rad, diam, diam);
       }
+      ctx.globalAlpha = 1.0;
     }
 
-    // 4. Furniture outlines
+    // 4. Furniture outlines (rotated by yawRadians + floor alignment)
     for (const obj of floorPlan?.objects || []) {
       const c = toScreen(obj.center);
-      const ow = obj.width * scale;
-      const oh = obj.depth * scale;
+      const ow = (obj.width || 0.7) * scale;
+      const oh = (obj.depth || 0.7) * scale;
+      ctx.save();
+      ctx.translate(c.x, c.y);
+      ctx.rotate(-((obj.yawRadians || 0) + angle));
       ctx.fillStyle = "rgba(255,255,255,0.05)";
       ctx.strokeStyle = "rgba(255,255,255,0.16)";
       ctx.lineWidth = 1;
-      ctx.fillRect(c.x - ow * 0.5, c.y - oh * 0.5, ow, oh);
-      ctx.strokeRect(c.x - ow * 0.5, c.y - oh * 0.5, ow, oh);
+      ctx.fillRect(-ow * 0.5, -oh * 0.5, ow, oh);
+      ctx.strokeRect(-ow * 0.5, -oh * 0.5, ow, oh);
+      ctx.restore();
     }
 
     // 5. Links & optional Fresnel zones
@@ -310,7 +373,8 @@ export class RadarCanvasRenderer {
         ctx.font = "600 10px ui-sans-serif, system-ui, sans-serif";
         ctx.fillStyle = "rgba(241,245,249,0.85)";
         ctx.textAlign = "center";
-        const label = em.name.length > 16 ? em.name.slice(0, 15) + "…" : em.name;
+        const rawName = em.name || "RF Beacon";
+        const label = rawName.length > 16 ? rawName.slice(0, 15) + "…" : rawName;
         ctx.fillText(label, p.x, p.y - 10);
       }
     }

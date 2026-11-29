@@ -4,9 +4,9 @@ import BeyondSightPhysics
 
 /// Tracks the iPhone's 6DoF ARKit world trajectory (cm-level VIO) for synthetic-aperture RF localization.
 final class ARPoseTracker: NSObject, ObservableObject, ARSessionDelegate {
-    @Published private(set) var currentPosition3D: Point3D = .zero
-    @Published private(set) var currentFloorPoint: Point2D = .zero
-    @Published private(set) var headingRadians: Double = 0.0
+    private(set) var currentPosition3D: Point3D = .zero
+    private(set) var currentFloorPoint: Point2D = .zero
+    private(set) var headingRadians: Double = 0.0
     @Published private(set) var trackingQuality: String = "Idle"
     @Published private(set) var trajectory: [Point2D] = []
 
@@ -57,7 +57,9 @@ final class ARPoseTracker: NSObject, ObservableObject, ARSessionDelegate {
             self.currentPosition3D = pos3D
             self.currentFloorPoint = floorPt
             self.headingRadians = heading
-            self.trackingQuality = quality
+            if self.trackingQuality != quality {
+                self.trackingQuality = quality
+            }
 
             if let last = self.trajectory.last {
                 if last.distance(to: floorPt) >= 0.12 {

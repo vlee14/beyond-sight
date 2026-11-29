@@ -7,12 +7,15 @@ import CoreMotion
 final class MotionGateService: ObservableObject {
     @Published private(set) var isStationary: Bool = false
     @Published private(set) var stillProgress: Double = 0.0
-    @Published private(set) var motionMagnitude: Double = 0.0
-    @Published private(set) var yawRadians: Double = 0.0
+    private(set) var motionMagnitude: Double = 0.0
+    private(set) var yawRadians: Double = 0.0
 
     private let manager = CMMotionManager()
     private let queue = OperationQueue()
-    private var quietSince: TimeInterval?
+    private var quietElapsed: TimeInterval = 0.0
+    private var lastSampleTs: TimeInterval?
+    private var lastPublishedStationary: Bool = false
+    private var lastPublishedProgress: Double = -1.0
     private let requiredQuietSeconds: TimeInterval = 2.5
 
     init() {
@@ -22,10 +25,15 @@ final class MotionGateService: ObservableObject {
 
     func start() {
         guard manager.isDeviceMotionAvailable, !manager.isDeviceMotionActive else { return }
+        quietElapsed = 0.0
+        lastSampleTs = nil
         manager.deviceMotionUpdateInterval = 0.05 // 20 Hz
         manager.startDeviceMotionUpdates(to: queue) { [weak self] motion, _ in
             guard let self, let motion else { return }
-            let now = Date().timeIntervalSinceReferenceDate
+            let now = motion.timestamp
+            let dt = self.lastSampleTs.map { max(0.0, min(0.5, now - $0)) } ?? 0.05
+            self.lastSampleTs = now
+
             let a = motion.userAcceleration
             let r = motion.rotationRate
             let accelMag = (a.x * a.x + a.y * a.y + a.z * a.z).squareRoot()
@@ -36,38 +44,34 @@ final class MotionGateService: ObservableObject {
             let movedNow = accelMag > 0.055 || gyroMag > 0.22
             let strictlyQuiet = accelMag < 0.032 && gyroMag < 0.08
 
-            let stationary: Bool
-            let progress: Double
-
             if movedNow {
-                self.quietSince = nil
-                stationary = false
-                progress = 0.0
+                self.quietElapsed = 0.0
             } else if strictlyQuiet {
-                if self.quietSince == nil {
-                    self.quietSince = now
-                }
-                let elapsed = now - (self.quietSince ?? now)
-                progress = min(1.0, elapsed / self.requiredQuietSeconds)
-                stationary = elapsed >= self.requiredQuietSeconds
-            } else {
-                // Deadband hysteresis: keep current state without advancing quiet timer
-                let elapsed = self.quietSince.map { now - $0 } ?? 0.0
-                stationary = elapsed >= self.requiredQuietSeconds
-                progress = min(1.0, elapsed / self.requiredQuietSeconds)
+                self.quietElapsed = min(self.requiredQuietSeconds, self.quietElapsed + dt)
             }
+            // Deadband hysteresis: hold quietElapsed constant without advancing or resetting.
 
+            let progress = min(1.0, self.quietElapsed / self.requiredQuietSeconds)
+            let stationary = self.quietElapsed >= self.requiredQuietSeconds
+            let quantizedProgress = (progress * 20.0).rounded() / 20.0
             let yaw = motion.attitude.yaw
-            DispatchQueue.main.async {
-                self.motionMagnitude = combined
-                self.isStationary = stationary
-                self.stillProgress = progress
-                self.yawRadians = yaw
+
+            self.motionMagnitude = combined
+            self.yawRadians = yaw
+
+            if stationary != self.lastPublishedStationary || abs(quantizedProgress - self.lastPublishedProgress) >= 0.049 {
+                self.lastPublishedStationary = stationary
+                self.lastPublishedProgress = quantizedProgress
+                DispatchQueue.main.async {
+                    self.isStationary = stationary
+                    self.stillProgress = quantizedProgress
+                }
             }
         }
     }
 
     func stop() {
         manager.stopDeviceMotionUpdates()
+        lastSampleTs = nil
     }
 }

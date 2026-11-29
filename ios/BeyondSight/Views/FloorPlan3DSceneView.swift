@@ -80,22 +80,53 @@ struct FloorPlan3DSceneView: UIViewRepresentable {
             context.coordinator.rebuildArchitecture(floorPlan: floorPlan, receiverPosition: receiverPosition)
             context.coordinator.lastArchSignature = sig
         }
-        context.coordinator.updateDynamicRF(
-            rtiFrame: rtiFrame,
-            links: links,
-            emitters: emitters,
-            receiverPosition: receiverPosition,
-            isArmed: isArmed
-        )
+        let dynSig = "\(rtiFrame?.timestamp ?? -1):\(isArmed):\(Int((receiverPosition.x * 20).rounded())),\(Int((receiverPosition.y * 20).rounded())):\(emitters.count):\(links.count)"
+        if context.coordinator.lastDynamicSignature != dynSig {
+            context.coordinator.lastDynamicSignature = dynSig
+            context.coordinator.updateDynamicRF(
+                rtiFrame: rtiFrame,
+                links: links,
+                emitters: emitters,
+                receiverPosition: receiverPosition,
+                isArmed: isArmed
+            )
+        }
+    }
+
+    static func dismantleUIView(_ uiView: SCNView, coordinator: Coordinator) {
+        uiView.isPlaying = false
+        uiView.scene = nil
     }
 
     final class Coordinator {
         var archRoot = SCNNode()
         var rfRoot = SCNNode()
         var lastArchSignature: String = ""
+        var lastDynamicSignature: String = ""
         private var centerOffset = Point2D.zero
+        private var alignAngle: Double = 0.0
         private var cosAlign: Double = 1.0
         private var sinAlign: Double = 0.0
+
+        // Reusable node pool & shared quantized materials for up to 420 volumetric RTI columns
+        private let voxelRoot = SCNNode()
+        private let overlayRoot = SCNNode()
+        private var voxelPool: [SCNNode] = []
+        private var voxelPoolInitialized = false
+        private lazy var heatMats: [SCNMaterial] = {
+            let specs: [(UIColor, CGFloat, CGFloat)] = [
+                (.cyan, 0.28, 0.38),
+                (.systemOrange, 0.42, 0.56),
+                (.systemRed, 0.52, 0.70)
+            ]
+            return specs.map { color, diffA, emitA in
+                let m = SCNMaterial()
+                m.diffuse.contents = color.withAlphaComponent(diffA)
+                m.emission.contents = color.withAlphaComponent(emitA)
+                m.writesToDepthBuffer = false
+                return m
+            }
+        }()
 
         private func toScene(_ pt: Point2D, y: Float = 0) -> SCNVector3 {
             let dx = pt.x - centerOffset.x
@@ -110,10 +141,12 @@ struct FloorPlan3DSceneView: UIViewRepresentable {
 
             if let longest = floorPlan.walls.max(by: { $0.length < $1.length }), longest.length > 0.5 {
                 let angle = -atan2(longest.end.y - longest.start.y, longest.end.x - longest.start.x)
+                alignAngle = angle
                 cosAlign = cos(angle)
                 sinAlign = sin(angle)
                 centerOffset = floorPlan.bounds(padding: 0).center
             } else {
+                alignAngle = 0.0
                 cosAlign = 1.0
                 sinAlign = 0.0
                 centerOffset = receiverPosition
@@ -185,7 +218,7 @@ struct FloorPlan3DSceneView: UIViewRepresentable {
                 }
             }
 
-            // 3. 3D Furniture blocks
+            // 3. 3D Furniture blocks (rotated by yawRadians + floor alignment)
             let objMat = SCNMaterial()
             objMat.diffuse.contents = UIColor(red: 0.35, green: 0.45, blue: 0.58, alpha: 0.35)
             for obj in floorPlan.objects {
@@ -194,7 +227,16 @@ struct FloorPlan3DSceneView: UIViewRepresentable {
                 box.materials = [objMat]
                 let node = SCNNode(geometry: box)
                 node.position = toScene(obj.center, y: Float(oh * 0.5))
+                node.eulerAngles.y = Float(obj.yawRadians + alignAngle)
                 archRoot.addChildNode(node)
+            }
+        }
+
+        private func ensureRFHierarchy() {
+            if !voxelPoolInitialized {
+                voxelPoolInitialized = true
+                rfRoot.addChildNode(voxelRoot)
+                rfRoot.addChildNode(overlayRoot)
             }
         }
 
@@ -205,7 +247,12 @@ struct FloorPlan3DSceneView: UIViewRepresentable {
             receiverPosition: Point2D,
             isArmed: Bool
         ) {
-            rfRoot.childNodes.forEach { $0.removeFromParentNode() }
+            ensureRFHierarchy()
+            SCNTransaction.begin()
+            SCNTransaction.disableActions = true
+            defer { SCNTransaction.commit() }
+
+            overlayRoot.childNodes.forEach { $0.removeFromParentNode() }
             let linkY: Float = 0.95
 
             // 1. iPhone Receiver Beacon
@@ -234,47 +281,58 @@ struct FloorPlan3DSceneView: UIViewRepresentable {
                 addBeam(from: p1, to: p2, radius: 0.018, color: beamColor)
             }
 
-            // 4. Volumetric 3D RTI Energy Columns
-            guard isArmed, let frame = rtiFrame else { return }
-            let normDenom = max(0.75, frame.maxIntensity)
-            for idx in 0..<frame.values.count {
-                let v = frame.values[idx]
-                guard v > 0.18 else { continue }
-                let t = min(1.0, v / normDenom)
-                let colH = CGFloat(0.22 + t * 1.5)
-                let colR = CGFloat(frame.grid.cellSize * 0.44)
-                let cyl = SCNCylinder(radius: colR, height: colH)
-                let mat = SCNMaterial()
-                let baseColor: UIColor = t < 0.45 ? .cyan : (t < 0.75 ? .systemOrange : .systemRed)
-                mat.diffuse.contents = baseColor.withAlphaComponent(CGFloat(0.18 + 0.35 * t))
-                mat.emission.contents = baseColor.withAlphaComponent(CGFloat(0.25 + 0.45 * t))
-                mat.writesToDepthBuffer = false
-                cyl.materials = [mat]
+            // 4. Pooled Volumetric 3D RTI Energy Columns (reuses SCNNodes + quantized materials)
+            var usedVoxels = 0
+            if isArmed, let frame = rtiFrame {
+                let normDenom = max(0.75, frame.maxIntensity)
+                let colR = Float(frame.grid.cellSize * 0.44)
+                for idx in 0..<frame.values.count {
+                    let v = frame.values[idx]
+                    guard v > 0.18 else { continue }
+                    let t = min(1.0, v / normDenom)
+                    let colH = Float(0.22 + t * 1.5)
+                    let matIdx = t < 0.45 ? 0 : (t < 0.75 ? 1 : 2)
 
-                let node = SCNNode(geometry: cyl)
-                node.position = toScene(frame.grid.center(at: idx), y: Float(colH * 0.5))
-                rfRoot.addChildNode(node)
-            }
+                    let node: SCNNode
+                    if usedVoxels < voxelPool.count {
+                        node = voxelPool[usedVoxels]
+                    } else {
+                        let cyl = SCNCylinder(radius: 1.0, height: 1.0)
+                        cyl.radialSegmentCount = 12
+                        node = SCNNode(geometry: cyl)
+                        voxelPool.append(node)
+                        voxelRoot.addChildNode(node)
+                    }
+                    node.isHidden = false
+                    node.scale = SCNVector3(colR, colH, colR)
+                    node.position = toScene(frame.grid.center(at: idx), y: colH * 0.5)
+                    node.geometry?.firstMaterial = heatMats[matIdx]
+                    usedVoxels += 1
+                }
 
-            // 5. 3D Glowing Kalman Motion Trail Ribbon
-            if frame.motionTrail.count >= 2 {
-                for i in 1..<frame.motionTrail.count {
-                    let frac = Float(i) / Float(frame.motionTrail.count)
-                    let a = toScene(frame.motionTrail[i - 1], y: linkY)
-                    let b = toScene(frame.motionTrail[i], y: linkY)
-                    addBeam(
-                        from: a,
-                        to: b,
-                        radius: CGFloat(0.012 + 0.02 * frac),
-                        color: UIColor.systemOrange.withAlphaComponent(CGFloat(0.25 + 0.65 * frac))
-                    )
+                // 5. 3D Glowing Kalman Motion Trail Ribbon
+                if frame.motionTrail.count >= 2 {
+                    for i in 1..<frame.motionTrail.count {
+                        let frac = Float(i) / Float(frame.motionTrail.count)
+                        let a = toScene(frame.motionTrail[i - 1], y: linkY)
+                        let b = toScene(frame.motionTrail[i], y: linkY)
+                        addBeam(
+                            from: a,
+                            to: b,
+                            radius: CGFloat(0.012 + 0.02 * frac),
+                            color: UIColor.systemOrange.withAlphaComponent(CGFloat(0.25 + 0.65 * frac))
+                        )
+                    }
+                }
+
+                // 6. Peak Human-Scale Motion Marker
+                if let peak = frame.peakPosition {
+                    let pHead = toScene(peak, y: 1.7)
+                    addBeacon(at: pHead, radius: 0.13, color: .systemRed, includeStem: true)
                 }
             }
-
-            // 6. Peak Human-Scale Motion Marker
-            if let peak = frame.peakPosition {
-                let pHead = toScene(peak, y: 1.7)
-                addBeacon(at: pHead, radius: 0.13, color: .systemRed, includeStem: true)
+            for i in usedVoxels..<voxelPool.count {
+                voxelPool[i].isHidden = true
             }
         }
 
@@ -286,7 +344,7 @@ struct FloorPlan3DSceneView: UIViewRepresentable {
             sphere.materials = [mat]
             let node = SCNNode(geometry: sphere)
             node.position = pos
-            rfRoot.addChildNode(node)
+            overlayRoot.addChildNode(node)
 
             if includeStem && pos.y > 0.05 {
                 let stem = SCNCylinder(radius: 0.008, height: CGFloat(pos.y))
@@ -295,7 +353,7 @@ struct FloorPlan3DSceneView: UIViewRepresentable {
                 stem.materials = [stemMat]
                 let stemNode = SCNNode(geometry: stem)
                 stemNode.position = SCNVector3(pos.x, pos.y * 0.5, pos.z)
-                rfRoot.addChildNode(stemNode)
+                overlayRoot.addChildNode(stemNode)
             }
         }
 
@@ -315,7 +373,7 @@ struct FloorPlan3DSceneView: UIViewRepresentable {
             let node = SCNNode(geometry: cyl)
             node.position = SCNVector3((p1.x + p2.x) * 0.5, (p1.y + p2.y) * 0.5, (p1.z + p2.z) * 0.5)
             node.look(at: p2, up: SCNVector3(0, 1, 0), localFront: SCNVector3(0, 1, 0))
-            rfRoot.addChildNode(node)
+            overlayRoot.addChildNode(node)
         }
     }
 }

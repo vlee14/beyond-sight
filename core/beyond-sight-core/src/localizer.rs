@@ -56,10 +56,13 @@ pub fn localize_emitter(
 
     let strongest = samples
         .iter()
-        .max_by(|a, b| a.rssi.partial_cmp(&b.rssi).unwrap())?
+        .filter(|s| s.rssi.is_finite() && s.receiver_position.x.is_finite() && s.receiver_position.y.is_finite())
+        .max_by(|a, b| a.rssi.total_cmp(&b.rssi))?
         .receiver_position;
-    let tx_hint = samples.iter().find_map(|s| s.tx_power_hint);
+    let tx_hint = samples.iter().find_map(|s| s.tx_power_hint.filter(|v| v.is_finite()));
     let init_p0 = tx_hint.unwrap_or_else(|| default_tx_power.max(max_rssi + 3.0));
+    let prior_w = if tx_hint.is_some() { 0.5 } else { 0.06 };
+    let prior_target = tx_hint.unwrap_or(default_tx_power);
     let n = fixed_exponent.clamp(1.6, 4.0);
     let ln10 = 10.0_f64.ln();
 
@@ -79,7 +82,7 @@ pub fn localize_emitter(
         let mut cy = seed.y.clamp(clamp_bounds.min_y, clamp_bounds.max_y);
         let mut cp0 = init_p0;
         let mut lambda = 0.1;
-        let mut cur_cost = eval_cost(cx, cy, cp0, n, samples, plan);
+        let mut cur_cost = eval_cost(cx, cy, cp0, n, prior_w, prior_target, samples, plan);
 
         for _ in 0..28 {
             let (mut h00, mut h01, mut h02, mut h11, mut h12, mut h22) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
@@ -111,8 +114,6 @@ pub fn localize_emitter(
                 g2 += w * res;
             }
 
-            let prior_w = if tx_hint.is_some() { 0.5 } else { 0.06 };
-            let prior_target = tx_hint.unwrap_or(default_tx_power);
             h22 += prior_w;
             g2 += prior_w * (prior_target - cp0);
 
@@ -134,7 +135,7 @@ pub fn localize_emitter(
             let nx = (cx + dx.clamp(-1.5, 1.5)).clamp(clamp_bounds.min_x, clamp_bounds.max_x);
             let ny = (cy + dy.clamp(-1.5, 1.5)).clamp(clamp_bounds.min_y, clamp_bounds.max_y);
             let np0 = (cp0 + dp.clamp(-4.0, 4.0)).clamp(-78.0, -38.0);
-            let new_cost = eval_cost(nx, ny, np0, n, samples, plan);
+            let new_cost = eval_cost(nx, ny, np0, n, prior_w, prior_target, samples, plan);
 
             if new_cost < cur_cost {
                 let imp = cur_cost - new_cost;
@@ -177,9 +178,19 @@ pub fn localize_emitter(
     })
 }
 
-fn eval_cost(x: f64, y: f64, p0: f64, n: f64, samples: &[RFSample], plan: &FloorPlan) -> f64 {
+#[allow(clippy::too_many_arguments)]
+fn eval_cost(
+    x: f64,
+    y: f64,
+    p0: f64,
+    n: f64,
+    prior_w: f64,
+    prior_target: f64,
+    samples: &[RFSample],
+    plan: &FloorPlan,
+) -> f64 {
     let pt = Point2D::new(x, y);
-    let mut cost = 0.0;
+    let mut cost = prior_w * (p0 - prior_target).powi(2);
     for s in samples {
         let dx = x - s.receiver_position.x;
         let dy = y - s.receiver_position.y;

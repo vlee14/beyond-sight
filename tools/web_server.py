@@ -8,54 +8,105 @@ live RF/RTI frames cleanly to the browser with zero external dependencies.
 """
 
 import datetime
+import ipaddress
 import json
 import mimetypes
+import re
 import socket
 import subprocess
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-WEB_DIR = REPO_ROOT / "web"
-LOGS_DIR = REPO_ROOT / "logs"
+WEB_DIR = (REPO_ROOT / "web").resolve()
+LOGS_DIR = (REPO_ROOT / "logs").resolve()
+MAX_PROXY_BYTES = 16 * 1024 * 1024  # 16 MB safety cap
 
 mimetypes.add_type("application/javascript", ".js")
 mimetypes.add_type("text/css", ".css")
 mimetypes.add_type("application/wasm", ".wasm")
 
+_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f"Redirect blocked: {msg}", headers, fp)
+
+
+_OPENER = urllib.request.build_opener(_NoRedirectHandler)
+
+
+def validate_lan_target(raw: str) -> str | None:
+    """Strictly validates that `raw` points to a private LAN Beyond Sight sync server on port 8787."""
+    parsed = urllib.parse.urlparse(raw.strip().rstrip("/"))
+    if parsed.scheme != "http":
+        return None
+    if parsed.username or parsed.password or parsed.path or parsed.params or parsed.query or parsed.fragment:
+        return None
+    if parsed.port != 8787:
+        return None
+    host = parsed.hostname or ""
+    try:
+        ip = ipaddress.IPv4Address(host)
+    except ValueError:
+        return None
+    if not ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast:
+        return None
+    return f"http://{ip}:8787"
+
+
+def _probe_ip(ip: str) -> str | None:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(0.25)
+    try:
+        if s.connect_ex((ip, 8787)) == 0:
+            return f"http://{ip}:8787"
+    except OSError:
+        return None
+    finally:
+        s.close()
+    return None
+
 
 def discover_iphone_server() -> str | None:
-    """Checks active IPv4 LAN neighbors for Beyond Sight's :8787 HTTP server."""
-    candidates = []
+    """Concurrently checks active IPv4 LAN neighbors for Beyond Sight's :8787 HTTP server."""
+    candidates: list[str] = []
     try:
         out = subprocess.check_output(["arp", "-a"], text=True, timeout=3)
-        for line in out.splitlines():
-            parts = line.split()
-            if len(parts) >= 2 and parts[0].count(".") == 3:
-                ip = parts[0]
-                if not ip.startswith(("224.", "239.", "255.", "169.254.", "127.")):
-                    candidates.append(ip)
+        for match in _IPV4_RE.findall(out):
+            try:
+                ip = ipaddress.IPv4Address(match)
+            except ValueError:
+                continue
+            if ip.is_private and not ip.is_loopback and not ip.is_link_local and not ip.is_multicast:
+                candidates.append(str(ip))
     except Exception:
         pass
 
-    for ip in dict.fromkeys(candidates):
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(0.22)
-        try:
-            if s.connect_ex((ip, 8787)) == 0:
-                return f"http://{ip}:8787"
-        finally:
-            s.close()
+    unique = list(dict.fromkeys(candidates))
+    if not unique:
+        return None
+    with ThreadPoolExecutor(max_workers=min(24, len(unique))) as ex:
+        futures = [ex.submit(_probe_ip, ip) for ip in unique]
+        for fut in as_completed(futures):
+            res = fut.result()
+            if res:
+                return res
     return None
 
 
 def fetch_url(url: str, timeout: float = 4.0) -> bytes:
-    with urllib.request.urlopen(url, timeout=timeout) as resp:
-        return resp.read()
+    with _OPENER.open(url, timeout=timeout) as resp:
+        data = resp.read(MAX_PROXY_BYTES + 1)
+        if len(data) > MAX_PROXY_BYTES:
+            raise ValueError("Remote response exceeded 16 MB safety limit")
+        return data
 
 
 class BeyondSightHandler(BaseHTTPRequestHandler):
@@ -88,10 +139,17 @@ class BeyondSightHandler(BaseHTTPRequestHandler):
 
         if path.startswith("/api/capture/"):
             rel = path[len("/api/capture/"):].split("/")
-            if len(rel) != 2 or rel[1] not in ("snapshot.json", "session_log.jsonl", "status.json"):
+            if (
+                len(rel) != 2
+                or rel[1] not in ("snapshot.json", "session_log.jsonl", "status.json")
+                or not rel[0]
+                or rel[0] in (".", "..")
+                or "\\" in rel[0]
+                or Path(rel[0]).name != rel[0]
+            ):
                 return self._send_json({"error": "invalid capture file"}, 400)
             target = (LOGS_DIR / rel[0] / rel[1]).resolve()
-            if not str(target).startswith(str(LOGS_DIR.resolve())) or not target.exists():
+            if not target.is_relative_to(LOGS_DIR) or not target.is_file():
                 return self._send_json({"error": "not found"}, 404)
             ctype = "application/json" if rel[1].endswith(".json") else "application/x-ndjson"
             return self._send(200, ctype, target.read_bytes())
@@ -101,9 +159,9 @@ class BeyondSightHandler(BaseHTTPRequestHandler):
 
         if path == "/api/live":
             qs = urllib.parse.parse_qs(parsed.query)
-            target = (qs.get("target") or [""])[0].strip().rstrip("/")
-            if not target.startswith("http://"):
-                return self._send_json({"error": "invalid target"}, 400)
+            target = validate_lan_target((qs.get("target") or [""])[0])
+            if not target:
+                return self._send_json({"error": "invalid LAN target (expected http://<private-ip>:8787)"}, 400)
             try:
                 # Prefer lightweight /live endpoint; fallback to /snapshot for older iOS builds
                 try:
@@ -117,7 +175,7 @@ class BeyondSightHandler(BaseHTTPRequestHandler):
         # Static files from web/
         rel_path = "index.html" if path == "/" else path.lstrip("/")
         file_path = (WEB_DIR / rel_path).resolve()
-        if not str(file_path).startswith(str(WEB_DIR.resolve())) or not file_path.is_file():
+        if not file_path.is_relative_to(WEB_DIR) or not file_path.is_file():
             return self._send(404, "text/plain", b"Not Found")
         ctype, _ = mimetypes.guess_type(str(file_path))
         self._send(200, ctype or "application/octet-stream", file_path.read_bytes())
@@ -126,16 +184,19 @@ class BeyondSightHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/api/pull":
             qs = urllib.parse.parse_qs(parsed.query)
-            target = (qs.get("target") or [""])[0].strip().rstrip("/")
-            if not target.startswith("http://"):
-                return self._send_json({"error": "invalid target"}, 400)
+            target = validate_lan_target((qs.get("target") or [""])[0])
+            if not target:
+                return self._send_json({"error": "invalid LAN target (expected http://<private-ip>:8787)"}, 400)
             try:
+                status_bytes = fetch_url(f"{target}/status")
+                snapshot_bytes = fetch_url(f"{target}/snapshot")
+                logs_bytes = fetch_url(f"{target}/logs")
                 stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
                 out_dir = LOGS_DIR / f"capture_{stamp}"
                 out_dir.mkdir(parents=True, exist_ok=True)
-                (out_dir / "status.json").write_bytes(fetch_url(f"{target}/status"))
-                (out_dir / "snapshot.json").write_bytes(fetch_url(f"{target}/snapshot"))
-                (out_dir / "session_log.jsonl").write_bytes(fetch_url(f"{target}/logs"))
+                (out_dir / "status.json").write_bytes(status_bytes)
+                (out_dir / "snapshot.json").write_bytes(snapshot_bytes)
+                (out_dir / "session_log.jsonl").write_bytes(logs_bytes)
                 return self._send_json({"saved": out_dir.name})
             except Exception as exc:
                 return self._send_json({"error": str(exc)}, 502)
@@ -145,6 +206,7 @@ class BeyondSightHandler(BaseHTTPRequestHandler):
 def main():
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 8090
     server = ThreadingHTTPServer(("127.0.0.1", port), BeyondSightHandler)
+    server.daemon_threads = True
     print(f"Beyond Sight Studio running at http://localhost:{port}")
     try:
         server.serve_forever()
