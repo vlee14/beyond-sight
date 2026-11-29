@@ -1,7 +1,7 @@
 import SwiftUI
 import BeyondSightPhysics
 
-/// High-clarity interactive Radar & Apartment Floorplan Canvas with pinch-to-zoom, drag-to-pan,
+/// High-clarity interactive Radar & Floorplan Canvas with pinch-to-zoom, drag-to-pan,
 /// live animated radar pulse rings, smooth thermal RTI glow, decluttered links, and mobility badges.
 struct FloorPlanCanvasView: View {
     let floorPlan: FloorPlan

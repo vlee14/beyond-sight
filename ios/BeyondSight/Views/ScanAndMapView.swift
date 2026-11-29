@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 import BeyondSightPhysics
 
-/// Tab 2: Clean RoomPlan / ARKit Apartment Mapper & Emitter Arrangement Manager.
+/// Tab 2: Clean RoomPlan / ARKit Space Mapper & Emitter Arrangement Manager.
 struct ScanAndMapView: View {
     @EnvironmentObject private var appState: AppState
     @State private var showingRoomPlanSheet: Bool = false
@@ -11,6 +11,12 @@ struct ScanAndMapView: View {
     @State private var fallbackARActive: Bool = false
     @State private var scanError: String?
     @State private var filterMode: EmitterFilter = .anchors
+    @State private var placementTarget: MapPlacementTarget = .phone
+
+    private enum MapPlacementTarget: String, CaseIterable {
+        case phone = "This Phone"
+        case anchor = "Selected Anchor"
+    }
 
     private enum EmitterFilter: String, CaseIterable {
         case anchors = "Anchors"
@@ -37,7 +43,7 @@ struct ScanAndMapView: View {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
                             Label(
-                                appState.floorPlan.walls.isEmpty ? "Map Your Apartment" : "\(appState.floorPlan.walls.count) Walls Saved",
+                                appState.floorPlan.walls.isEmpty ? "Map Your Space" : "\(appState.floorPlan.walls.count) Walls Saved",
                                 systemImage: "arkit"
                             )
                             .font(.headline)
@@ -79,18 +85,29 @@ struct ScanAndMapView: View {
                     .padding(12)
                     .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
 
-                    // 2. Interactive Tap-to-Pin Floorplan
-                    VStack(alignment: .leading, spacing: 6) {
+                    // 2. Interactive Tap-to-Place Floorplan (Place Phone or Pin Anchor)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Picker("Tap map to place", selection: $placementTarget) {
+                            ForEach(MapPlacementTarget.allCases, id: \.self) { target in
+                                Text(target.rawValue).tag(target)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+
                         HStack {
-                            Text("Tap map to place:")
+                            Image(systemName: placementTarget == .phone ? "iphone.radiowaves.left.and.right" : "mappin.and.ellipse")
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
-                            if let selID = appState.selectedEmitterID, let em = appState.emitters[selID] {
-                                Text(em.name)
-                                    .font(.caption.weight(.bold))
+                                .foregroundStyle(placementTarget == .phone ? .cyan : .mint)
+                            if placementTarget == .phone {
+                                Text("Tap where you set your phone down to track motion")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            } else if let selID = appState.selectedEmitterID, let em = appState.emitters[selID] {
+                                Text("Tap map to pin \(em.name)")
+                                    .font(.caption.weight(.semibold))
                                     .foregroundStyle(.mint)
                             } else {
-                                Text("Select a device below")
+                                Text("Select an anchor below, then tap map to pin")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -109,8 +126,10 @@ struct ScanAndMapView: View {
                             showAllLabels: true,
                             showRadarPulse: false,
                             onTapFloorPoint: { pt in
-                                if let selID = appState.selectedEmitterID {
-                                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                if placementTarget == .phone {
+                                    appState.setPhonePosition(at: pt)
+                                } else if let selID = appState.selectedEmitterID {
                                     appState.pinEmitter(id: selID, at: pt)
                                 }
                             }
@@ -285,7 +304,7 @@ struct ScanAndMapView: View {
             .ignoresSafeArea()
 
             VStack(spacing: 10) {
-                Text("Walk slowly around your apartment — walls & RF anchors auto-save when done")
+                Text("Walk slowly around your space — walls & RF anchors auto-save when done")
                     .font(.caption)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 12)

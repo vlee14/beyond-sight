@@ -23,7 +23,7 @@ private final class SyncPayloadCache: @unchecked Sendable {
     }
 }
 
-/// Central application coordinator linking live iOS sensors, persistent apartment maps & baselines,
+/// Central application coordinator linking live iOS sensors, persistent space maps & baselines,
 /// dynamic moving-emitter arrangement tracking, the RTI physics engine, and local Wi-Fi log sync.
 @MainActor
 final class AppState: ObservableObject {
@@ -52,6 +52,7 @@ final class AppState: ObservableObject {
     @Published var rtiFrame: RTIFrame?
     @Published var rtiMode: RTIMode = .variance
     @Published var isBaselinesLocked: Bool = false
+    @Published var baselineCountdownSeconds: Int? = nil
     @Published var baselineSavedAt: Date?
     @Published var mapSavedAt: Date?
     @Published var selectedEmitterID: String?
@@ -69,6 +70,7 @@ final class AppState: ObservableObject {
     // Per-emitter walk-around samples for synthetic-aperture localization & path-loss fitting.
     private var walkSamples: [String: [RFSample]] = [:]
     private var rtiTimer: Timer?
+    private var baselineCountdownTask: Task<Void, Never>?
     private var lastLocalizationRun: TimeInterval = 0
     private var lastRTILogTime: TimeInterval = 0
     private var cancellables: Set<AnyCancellable> = []
@@ -146,7 +148,26 @@ final class AppState: ObservableObject {
         refreshCachedSyncPayloads()
     }
 
+    func beginBaselineCountdown(seconds: Int = 5) {
+        baselineCountdownTask?.cancel()
+        baselineCountdownSeconds = seconds
+        showToast("Step away — locking baseline in \(seconds)s")
+        baselineCountdownTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            for remaining in stride(from: seconds, through: 1, by: -1) {
+                self.baselineCountdownSeconds = remaining
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                if Task.isCancelled { return }
+            }
+            self.baselineCountdownSeconds = nil
+            self.saveAndLockBaseline()
+        }
+    }
+
     func saveAndLockBaseline() {
+        baselineCountdownTask?.cancel()
+        baselineCountdownTask = nil
+        baselineCountdownSeconds = nil
         linkProcessor.lockBaselines()
         isBaselinesLocked = true
         baselineSavedAt = Date()
@@ -162,10 +183,23 @@ final class AppState: ObservableObject {
     }
 
     func unlockAdaptiveBaseline() {
+        baselineCountdownTask?.cancel()
+        baselineCountdownTask = nil
+        baselineCountdownSeconds = nil
         linkProcessor.unlockBaselines()
         isBaselinesLocked = false
         saveWorkspaceToDisk()
         showToast("Switched to adaptive baseline")
+    }
+
+    /// Manually sets where the stationary phone is resting on the mapped floorplan so all RF
+    /// Fresnel links and 2D/3D motion reconstructions align with the phone's actual spot.
+    func setPhonePosition(at point: Point2D) {
+        receiverPosition = point
+        rtiSolver.invalidateCache()
+        recomputePathLossFit()
+        saveWorkspaceToDisk()
+        showToast("Phone position updated")
     }
 
     func applyScannedFloorPlan(_ plan: FloorPlan) {
@@ -238,14 +272,14 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// Stationary in-apartment anchors fed into RTI.
-    /// Filters out distant neighbors' weak beacons (< -78 dBm) unless explicitly pinned,
+    /// Stationary in-space anchors fed into RTI.
+    /// Filters out distant weak beacons (< -78 dBm) unless explicitly pinned,
     /// and prefers named devices over anonymous BLE MACs for a clean, reliable sensor mesh.
     var stationaryAnchors: [RFEmitter] {
         let now = Date()
         let fresh = emitters.values.filter { emitter in
-            let isStrongInApartment = emitter.lastRSSI >= -78.0 && emitter.sampleCount >= 4
-            let eligible = emitter.isUserLocked || (emitter.isStationaryAnchor && isStrongInApartment)
+            let isStrongNearby = emitter.lastRSSI >= -78.0 && emitter.sampleCount >= 4
+            let eligible = emitter.isUserLocked || (emitter.isStationaryAnchor && isStrongNearby)
             return eligible &&
                 emitter.mobility != .mobile &&
                 emitter.position != nil &&
@@ -262,7 +296,7 @@ final class AppState: ObservableObject {
         )
     }
 
-    /// All visible emitters to draw on the map (top in-apartment anchors + recently moved strong devices).
+    /// All visible emitters to draw on the map (top nearby anchors + recently moved strong devices).
     var visibleMapEmitters: [RFEmitter] {
         let now = Date()
         var byID: [String: RFEmitter] = [:]

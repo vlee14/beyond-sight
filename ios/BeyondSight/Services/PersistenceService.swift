@@ -1,7 +1,7 @@
 import Foundation
 import BeyondSightPhysics
 
-/// Persists the apartment floorplan, localized/pinned emitter arrangement, and calibrated RF baselines
+/// Persists the floorplan, localized/pinned emitter arrangement, and calibrated RF baselines
 /// to the app's Documents directory so everything restores cleanly across launches.
 final class PersistenceService {
     private let workspaceURL: URL

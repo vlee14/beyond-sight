@@ -25,7 +25,7 @@ public struct ArrangementUpdate: Sendable {
 }
 
 /// Tracks multi-timescale RSSI shifts per emitter so that when a movable emitter
-/// (phone, tablet, laptop) changes position in the apartment, Beyond Sight detects the
+/// (phone, tablet, laptop) changes position in the mapped space, Beyond Sight detects the
 /// sustained shift, updates its estimated map placement, and re-baselines it without
 /// confusing it with a transient human Fresnel-zone crossing.
 public final class EmitterArrangementTracker {

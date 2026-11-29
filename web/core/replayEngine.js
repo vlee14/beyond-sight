@@ -3,7 +3,7 @@
  *
  * Replays captured `snapshot.json` + `session_log.jsonl` through the exact shared
  * `RFLinkProcessor` + `RTISolver` core so you can scrub time, adjust noise/filter
- * parameters, and evaluate detection accuracy on real apartment recordings.
+ * parameters, and evaluate detection accuracy on real recordings.
  */
 
 import {

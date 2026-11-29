@@ -4,7 +4,7 @@ import XCTest
 final class BeyondSightPhysicsTests: XCTestCase {
 
     func testWallCrossingsAndDoorwayExclusion() {
-        let plan = FloorPlan.demoTwoRoomApartment()
+        let plan = FloorPlan.demoTwoRoomSpace()
         // Crossing solid drywall partition at x=4, y=2.0
         let solidHits = plan.wallCrossings(from: Point2D(x: 1.5, y: 2.0), to: Point2D(x: 6.5, y: 2.0))
         XCTAssertEqual(solidHits.count, 1)
@@ -20,7 +20,7 @@ final class BeyondSightPhysicsTests: XCTestCase {
     }
 
     func testSyntheticApertureLocalizationAccuracy() {
-        let plan = FloorPlan.demoTwoRoomApartment()
+        let plan = FloorPlan.demoTwoRoomSpace()
         let sim = RFPhysicsSimulator(floorPlan: plan, noiseStdDB: 1.5, seed: 101)
         let targetEmitter = sim.emitters[1] // Floor Lamp Bulb at (0.6, 0.6)
         guard let truePos = targetEmitter.position else {
@@ -49,7 +49,7 @@ final class BeyondSightPhysicsTests: XCTestCase {
     }
 
     func testThroughWallRTIDetectionAndLocalization() {
-        let plan = FloorPlan.demoTwoRoomApartment()
+        let plan = FloorPlan.demoTwoRoomSpace()
         let sim = RFPhysicsSimulator(floorPlan: plan, receiverPosition: Point2D(x: 1.3, y: 2.5), noiseStdDB: 0.9, seed: 77)
         let processor = RFLinkProcessor(varianceWindowSeconds: 3.0)
         let solver = RTISolver()
@@ -97,7 +97,7 @@ final class BeyondSightPhysicsTests: XCTestCase {
     }
 
     func testPathLossAndWallAttenuationFit() {
-        let plan = FloorPlan.demoTwoRoomApartment()
+        let plan = FloorPlan.demoTwoRoomSpace()
         let emitterPos = Point2D(x: 1.0, y: 2.5)
         var samples: [RFSample] = []
 

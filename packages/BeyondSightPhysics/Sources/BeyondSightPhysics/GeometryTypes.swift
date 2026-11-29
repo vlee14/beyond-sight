@@ -237,8 +237,8 @@ public struct FloorPlan: Identifiable, Codable, Hashable, Sendable {
         wallCrossings(from: a, to: b).reduce(0.0) { $0 + $1.material.typicalAttenuationDB }
     }
 
-    /// Default 8m x 5m two-room apartment with a central drywall partition and doorway.
-    public static func demoTwoRoomApartment() -> FloorPlan {
+    /// Default 8m x 5m two-room space with a central drywall partition and doorway.
+    public static func demoTwoRoomSpace() -> FloorPlan {
         let walls: [WallSegment] = [
             // Outer perimeter: X in [0, 8], Y in [0, 5]
             WallSegment(start: Point2D(x: 0, y: 0), end: Point2D(x: 8, y: 0), material: .drywall),

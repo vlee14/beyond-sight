@@ -41,7 +41,7 @@ public final class RFPhysicsSimulator {
     private var simTime: TimeInterval = 0.0
 
     public init(
-        floorPlan: FloorPlan = .demoTwoRoomApartment(),
+        floorPlan: FloorPlan = .demoTwoRoomSpace(),
         receiverPosition: Point2D = Point2D(x: 1.3, y: 2.5),
         noiseStdDB: Double = 1.1,
         seed: UInt64 = 42

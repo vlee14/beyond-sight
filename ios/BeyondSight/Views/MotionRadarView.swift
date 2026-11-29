@@ -96,24 +96,33 @@ struct MotionRadarView: View {
                         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                         if appState.isBaselinesLocked {
                             appState.unlockAdaptiveBaseline()
-                        } else {
+                        } else if appState.baselineCountdownSeconds != nil {
+                            // Second tap locks immediately without waiting for the 5s step-away timer
                             appState.saveAndLockBaseline()
+                        } else {
+                            appState.beginBaselineCountdown(seconds: 5)
                         }
                     } label: {
                         HStack(spacing: 7) {
-                            Image(systemName: appState.isBaselinesLocked ? "checkmark.shield.fill" : "scope")
-                            Text(appState.isBaselinesLocked ? "Baseline Saved" : "Save Baseline")
+                            Image(systemName: appState.isBaselinesLocked
+                                ? "checkmark.shield.fill"
+                                : (appState.baselineCountdownSeconds != nil ? "figure.walk" : "scope"))
+                            Text(appState.isBaselinesLocked
+                                ? "Baseline Saved"
+                                : (appState.baselineCountdownSeconds.map { "Step Away (\($0)s) • Tap: Now" } ?? "Save Baseline"))
                                 .fontWeight(.semibold)
                         }
                         .font(.subheadline)
-                        .foregroundStyle(appState.isBaselinesLocked ? Color.black : Color.black)
+                        .foregroundStyle(Color.black)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 11)
                         .background(
                             LinearGradient(
                                 colors: appState.isBaselinesLocked
                                     ? [Color.mint, Color(red: 0.18, green: 0.85, blue: 0.68)]
-                                    : [Color.cyan, Color(red: 0.22, green: 0.74, blue: 0.98)],
+                                    : (appState.baselineCountdownSeconds != nil
+                                        ? [Color.orange, Color.yellow]
+                                        : [Color.cyan, Color(red: 0.22, green: 0.74, blue: 0.98)]),
                                 startPoint: .leading,
                                 endPoint: .trailing
                             ),

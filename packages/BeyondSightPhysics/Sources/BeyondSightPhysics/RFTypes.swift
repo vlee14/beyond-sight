@@ -53,7 +53,7 @@ public struct SavedLinkBaseline: Codable, Hashable, Sendable {
     }
 }
 
-/// Complete serializable apartment map, emitter arrangement, and RF baseline snapshot.
+/// Complete serializable floorplan map, emitter arrangement, and RF baseline snapshot.
 public struct SavedWorkspaceSnapshot: Codable, Sendable {
     public var schemaVersion: Int
     public var savedAt: Date
