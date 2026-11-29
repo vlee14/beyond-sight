@@ -70,7 +70,7 @@ final class BeyondSightRoomCaptureCoordinator: NSObject, RoomCaptureViewDelegate
     }
 
     required init?(coder: NSCoder) {
-        super.init(coder: coder)
+        super.init()
     }
 
     func encode(with coder: NSCoder) {
