@@ -26,7 +26,7 @@ impl Default for RTISolver {
             excess_path_length_meters: 0.28,
             correlation_distance_meters: 1.25,
             regularization_alpha: 0.65,
-            detection_threshold: 0.45,
+            detection_threshold: 0.32,
             cache_key: String::new(),
             cached_pi: Vec::new(),
             temporal_field: Vec::new(),
@@ -88,7 +88,7 @@ impl RTISolver {
             self.cached_pi = self.compute_projection(links, &grid);
             self.cache_key = key;
             if self.temporal_field.len() != m {
-                self.temporal_field = vec![0.0; m];
+                self.temporal_field.clear();
             }
         }
 
@@ -305,7 +305,7 @@ fn gaussian_smooth_2d(values: &[f64], cols: usize, rows: usize) -> Vec<f64> {
             let left = if c > 0 { values[base + c - 1] } else { values[base + c] };
             let mid = values[base + c];
             let right = if c + 1 < cols { values[base + c + 1] } else { values[base + c] };
-            temp[base + c] = 0.25 * left + 0.50 * mid + 0.25 * right;
+            temp[base + c] = 0.15 * left + 0.70 * mid + 0.15 * right;
         }
     }
     let mut out = vec![0.0; values.len()];
@@ -314,7 +314,7 @@ fn gaussian_smooth_2d(values: &[f64], cols: usize, rows: usize) -> Vec<f64> {
             let up = if r > 0 { temp[(r - 1) * cols + c] } else { temp[r * cols + c] };
             let mid = temp[r * cols + c];
             let down = if r + 1 < rows { temp[(r + 1) * cols + c] } else { temp[r * cols + c] };
-            out[r * cols + c] = 0.25 * up + 0.50 * mid + 0.25 * down;
+            out[r * cols + c] = 0.15 * up + 0.70 * mid + 0.15 * down;
         }
     }
     out

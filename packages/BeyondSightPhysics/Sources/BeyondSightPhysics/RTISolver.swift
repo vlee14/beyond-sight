@@ -21,7 +21,7 @@ public final class RTISolver {
             excessPathLengthMeters: Double = 0.28,
             correlationDistanceMeters: Double = 1.25,
             regularizationAlpha: Double = 0.65,
-            detectionThreshold: Double = 0.35
+            detectionThreshold: Double = 0.32
         ) {
             self.excessPathLengthMeters = excessPathLengthMeters
             self.correlationDistanceMeters = correlationDistanceMeters
@@ -99,7 +99,7 @@ public final class RTISolver {
             cachedReceiver = receiverPos
             cachedLinkCount = n
             if temporalField.count != m {
-                temporalField = Array(repeating: 0.0, count: m)
+                temporalField = []
             }
         }
 
@@ -230,7 +230,7 @@ public final class RTISolver {
                 let l = c > 0 ? values[base + c - 1] : values[base + c]
                 let m = values[base + c]
                 let ri = c + 1 < cols ? values[base + c + 1] : values[base + c]
-                temp[base + c] = 0.25 * l + 0.50 * m + 0.25 * ri
+                temp[base + c] = 0.15 * l + 0.70 * m + 0.15 * ri
             }
         }
         var out = Array(repeating: 0.0, count: values.count)
@@ -239,7 +239,7 @@ public final class RTISolver {
                 let u = r > 0 ? temp[(r - 1) * cols + c] : temp[r * cols + c]
                 let m = temp[r * cols + c]
                 let d = r + 1 < rows ? temp[(r + 1) * cols + c] : temp[r * cols + c]
-                out[r * cols + c] = 0.25 * u + 0.50 * m + 0.25 * d
+                out[r * cols + c] = 0.15 * u + 0.70 * m + 0.15 * d
             }
         }
         return out

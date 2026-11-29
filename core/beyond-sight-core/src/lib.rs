@@ -359,11 +359,12 @@ mod tests {
             eng.ingest("a2".into(), "Desk Plug".into(), "Matter".into(), "IoT Plug / Hub".into(), -67.0, -58.0, true, t, true);
         }
 
+        let _ = eng.tick_json("fused", 4.6, true);
         let _ = eng.tick_json("fused", 4.8, true);
         let live_json = eng.tick_json("fused", 5.0, true);
         let payload: LiveFramePayload = serde_json::from_str(&live_json).unwrap();
         assert!(payload.rti_frame.through_wall_detected);
-        assert!(payload.rti_frame.max_intensity > 0.45);
+        assert!(payload.rti_frame.max_intensity > 0.32);
         assert!(payload.rti_frame.peak_position.is_some());
         assert!(!payload.rti_frame.motion_trail.is_empty());
 

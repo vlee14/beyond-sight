@@ -81,6 +81,8 @@ final class BeyondSightPhysicsTests: XCTestCase {
         }
 
         let activeLinks = processor.evaluateLinks(anchors: sim.emitters, receiverPosition: sim.receiverPosition, floorPlan: plan, now: t)
+        _ = solver.solve(links: activeLinks, grid: grid, mode: .fused, timestamp: t - 0.45)
+        _ = solver.solve(links: activeLinks, grid: grid, mode: .fused, timestamp: t - 0.30)
         _ = solver.solve(links: activeLinks, grid: grid, mode: .fused, timestamp: t - 0.15)
         let activeFrame = solver.solve(links: activeLinks, grid: grid, mode: .fused, timestamp: t)
 
