@@ -181,13 +181,31 @@ struct PhysicsLabView: View {
 
                 guard hist.count >= 2 else { return }
                 var trace = Path()
+                var area = Path()
                 for (idx, val) in hist.enumerated() {
                     let x = size.width * CGFloat(idx) / CGFloat(max(1, hist.count - 1))
                     let y = yPos(val)
-                    if idx == 0 { trace.move(to: CGPoint(x: x, y: y)) }
-                    else { trace.addLine(to: CGPoint(x: x, y: y)) }
+                    if idx == 0 {
+                        trace.move(to: CGPoint(x: x, y: y))
+                        area.move(to: CGPoint(x: x, y: size.height))
+                        area.addLine(to: CGPoint(x: x, y: y))
+                    } else {
+                        trace.addLine(to: CGPoint(x: x, y: y))
+                        area.addLine(to: CGPoint(x: x, y: y))
+                    }
                 }
-                ctx.stroke(trace, with: .color(link.motionZScore >= 2.2 ? .red : .cyan), lineWidth: 2.2)
+                area.addLine(to: CGPoint(x: size.width, y: size.height))
+                area.closeSubpath()
+                let traceColor: Color = link.motionZScore >= 2.5 ? .red : .cyan
+                ctx.fill(
+                    area,
+                    with: .linearGradient(
+                        Gradient(colors: [traceColor.opacity(0.30), traceColor.opacity(0.0)]),
+                        startPoint: CGPoint(x: 0, y: 0),
+                        endPoint: CGPoint(x: 0, y: size.height)
+                    )
+                )
+                ctx.stroke(trace, with: .color(traceColor), lineWidth: 2.2)
             }
             .frame(height: 135)
             .background(Color(red: 0.03, green: 0.05, blue: 0.09), in: RoundedRectangle(cornerRadius: 12))

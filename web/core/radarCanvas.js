@@ -315,10 +315,34 @@ export class RadarCanvasRenderer {
       }
     }
 
-    // 8. Peak Motion Reticle
+    // 8. Glowing Kalman Motion Trail + Peak Reticle
+    if (isArmed && rtiFrame?.motionTrail?.length >= 2) {
+      const trail = rtiFrame.motionTrail;
+      for (let i = 1; i < trail.length; i++) {
+        const a = toScreen(trail[i - 1]);
+        const b = toScreen(trail[i]);
+        const frac = i / trail.length;
+        ctx.strokeStyle = `rgba(251, 146, 60, ${0.15 + 0.7 * frac})`;
+        ctx.lineWidth = 1.5 + 3.0 * frac;
+        ctx.lineCap = "round";
+        ctx.beginPath();
+        ctx.moveTo(a.x, a.y);
+        ctx.lineTo(b.x, b.y);
+        ctx.stroke();
+      }
+    }
+
     if (isArmed && rtiFrame?.peakPosition) {
       const pk = toScreen(rtiFrame.peakPosition);
       const r = 13 + 4 * Math.sin(phase * Math.PI * 2);
+      const halo = ctx.createRadialGradient(pk.x, pk.y, 2, pk.x, pk.y, r * 2.1);
+      halo.addColorStop(0, "rgba(248,113,113,0.45)");
+      halo.addColorStop(1, "rgba(248,113,113,0)");
+      ctx.fillStyle = halo;
+      ctx.beginPath();
+      ctx.arc(pk.x, pk.y, r * 2.1, 0, Math.PI * 2);
+      ctx.fill();
+
       ctx.strokeStyle = "#f87171";
       ctx.lineWidth = 2.2;
       ctx.beginPath();
@@ -326,10 +350,11 @@ export class RadarCanvasRenderer {
       ctx.stroke();
 
       const d = dist2D(receiverPosition, rtiFrame.peakPosition);
+      const confPct = Math.round((rtiFrame.confidence || 0) * 100);
       ctx.font = "700 10px ui-monospace, monospace";
       ctx.fillStyle = "#fb923c";
       ctx.textAlign = "center";
-      ctx.fillText(`MOTION ${d.toFixed(1)}m`, pk.x, pk.y - r - 6);
+      ctx.fillText(`MOTION ${d.toFixed(1)}m${confPct > 0 ? ` • ${confPct}%` : ""}`, pk.x, pk.y - r - 6);
     }
 
     // 9. iPhone Receiver Dot

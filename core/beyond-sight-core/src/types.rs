@@ -221,6 +221,10 @@ pub struct RTIFrame {
     pub through_wall_detected: bool,
     pub active_link_count: usize,
     pub mode: String,
+    #[serde(default)]
+    pub confidence: f64,
+    #[serde(default)]
+    pub motion_trail: Vec<Point2D>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

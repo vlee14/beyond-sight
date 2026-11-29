@@ -161,8 +161,11 @@ struct FloorPlanCanvasView: View {
                         drawWallsAndDoors(context: &context, vp: vp)
                         drawTrajectory(context: &context, vp: vp)
                         drawEmitters(context: &context, vp: vp)
-                        if showHeatmap, let peak = rtiFrame?.peakPosition {
-                            drawPeakReticle(context: &context, peak: peak, vp: vp, phase: phase)
+                        if showHeatmap, let frame = rtiFrame {
+                            drawMotionTrail(context: &context, trail: frame.motionTrail, vp: vp)
+                            if let peak = frame.peakPosition {
+                                drawPeakReticle(context: &context, peak: peak, confidence: frame.confidence, vp: vp, phase: phase)
+                            }
                         }
                         drawReceiver(context: &context, vp: vp)
                     }
@@ -393,14 +396,33 @@ struct FloorPlanCanvasView: View {
         }
     }
 
-    private func drawPeakReticle(context: inout GraphicsContext, peak: Point2D, vp: ViewportTransform, phase: Double) {
+    private func drawMotionTrail(context: inout GraphicsContext, trail: [Point2D], vp: ViewportTransform) {
+        guard trail.count >= 2 else { return }
+        for i in 1..<trail.count {
+            let frac = Double(i) / Double(trail.count)
+            var seg = Path()
+            seg.move(to: vp.toScreen(trail[i - 1]))
+            seg.addLine(to: vp.toScreen(trail[i]))
+            context.stroke(
+                seg,
+                with: .color(.orange.opacity(0.18 + 0.72 * frac)),
+                style: StrokeStyle(lineWidth: CGFloat(1.5 + 3.0 * frac), lineCap: .round)
+            )
+        }
+    }
+
+    private func drawPeakReticle(context: inout GraphicsContext, peak: Point2D, confidence: Double, vp: ViewportTransform, phase: Double) {
         let p = vp.toScreen(peak)
         let r = CGFloat(13.0 + 5.0 * sin(phase * 2.0 * Double.pi))
+        let haloRect = CGRect(x: p.x - r * 1.9, y: p.y - r * 1.9, width: r * 3.8, height: r * 3.8)
+        context.fill(Path(ellipseIn: haloRect), with: .color(.red.opacity(0.18)))
+
         let ring = Path(ellipseIn: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2))
-        context.stroke(ring, with: .color(.red.opacity(0.9)), lineWidth: 2.2)
+        context.stroke(ring, with: .color(.red.opacity(0.92)), lineWidth: 2.2)
 
         let dist = receiverPosition.distance(to: peak)
-        let tag = Text(String(format: "MOTION %.1fm", dist))
+        let pct = Int((confidence * 100.0).rounded())
+        let tag = Text(String(format: "MOTION %.1fm • %d%%", dist, pct))
             .font(.system(size: 9, weight: .bold, design: .monospaced))
             .foregroundColor(.orange)
         context.draw(tag, at: CGPoint(x: p.x, y: p.y - r - 10))

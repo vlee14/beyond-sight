@@ -228,6 +228,8 @@ public struct RTIFrame: Codable, Hashable, Sendable {
     public var throughWallDetected: Bool
     public var activeLinkCount: Int
     public var mode: RTIMode
+    public var confidence: Double
+    public var motionTrail: [Point2D]
 
     public init(
         timestamp: TimeInterval,
@@ -237,7 +239,9 @@ public struct RTIFrame: Codable, Hashable, Sendable {
         peakPosition: Point2D?,
         throughWallDetected: Bool,
         activeLinkCount: Int,
-        mode: RTIMode
+        mode: RTIMode,
+        confidence: Double = 0.0,
+        motionTrail: [Point2D] = []
     ) {
         self.timestamp = timestamp
         self.grid = grid
@@ -247,6 +251,8 @@ public struct RTIFrame: Codable, Hashable, Sendable {
         self.throughWallDetected = throughWallDetected
         self.activeLinkCount = activeLinkCount
         self.mode = mode
+        self.confidence = confidence
+        self.motionTrail = motionTrail
     }
 }
 

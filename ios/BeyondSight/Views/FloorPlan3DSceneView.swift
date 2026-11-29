@@ -256,10 +256,25 @@ struct FloorPlan3DSceneView: UIViewRepresentable {
                 rfRoot.addChildNode(node)
             }
 
-            // 5. Peak Human-Scale Motion Marker
+            // 5. 3D Glowing Kalman Motion Trail Ribbon
+            if frame.motionTrail.count >= 2 {
+                for i in 1..<frame.motionTrail.count {
+                    let frac = Float(i) / Float(frame.motionTrail.count)
+                    let a = toScene(frame.motionTrail[i - 1], y: linkY)
+                    let b = toScene(frame.motionTrail[i], y: linkY)
+                    addBeam(
+                        from: a,
+                        to: b,
+                        radius: CGFloat(0.012 + 0.02 * frac),
+                        color: UIColor.systemOrange.withAlphaComponent(CGFloat(0.25 + 0.65 * frac))
+                    )
+                }
+            }
+
+            // 6. Peak Human-Scale Motion Marker
             if let peak = frame.peakPosition {
                 let pHead = toScene(peak, y: 1.7)
-                addBeacon(at: pHead, radius: 0.12, color: .systemRed, includeStem: true)
+                addBeacon(at: pHead, radius: 0.13, color: .systemRed, includeStem: true)
             }
         }
 

@@ -32,12 +32,18 @@ public final class RTISolver {
 
     public var config: Configuration
 
-    // Cached geometry projection matrix Pi (M x N, row-major) so steady-state updates are O(M * N).
+    // Cached geometry projection matrix Pi (M x N, row-major) + temporal post-processing state.
     private var cachedGrid: VoxelGrid?
     private var cachedSignature: [String] = []
     private var cachedReceiver: Point2D?
     private var cachedPi: [Double] = []
     private var cachedLinkCount: Int = 0
+    private var temporalField: [Double] = []
+    private var trackedPos: Point2D?
+    private var trackedVel: Point2D = .zero
+    private var lastTrackTs: TimeInterval = 0
+    private var consecutiveHits: Int = 0
+    private var motionTrail: [Point2D] = []
 
     public init(config: Configuration = Configuration()) {
         self.config = config
@@ -49,9 +55,15 @@ public final class RTISolver {
         cachedReceiver = nil
         cachedPi = []
         cachedLinkCount = 0
+        temporalField = []
+        trackedPos = nil
+        trackedVel = .zero
+        consecutiveHits = 0
+        motionTrail = []
     }
 
-    /// Reconstructs a 2D RF attenuation/motion heatmap from the active RF links.
+    /// Reconstructs a 2D RF attenuation/motion heatmap with 3x3 Gaussian spatial smoothing,
+    /// asymmetric temporal persistence, sub-voxel centroid, and Alpha-Beta Kalman target tracking.
     public func solve(
         links: [RFLinkState],
         grid: VoxelGrid,
@@ -61,6 +73,7 @@ public final class RTISolver {
         let m = grid.count
         let n = links.count
         guard n > 0, m > 0 else {
+            consecutiveHits = 0
             return RTIFrame(
                 timestamp: timestamp,
                 grid: grid,
@@ -69,7 +82,9 @@ public final class RTISolver {
                 peakPosition: nil,
                 throughWallDetected: false,
                 activeLinkCount: 0,
-                mode: mode
+                mode: mode,
+                confidence: 0.0,
+                motionTrail: []
             )
         }
 
@@ -83,56 +98,171 @@ public final class RTISolver {
             cachedSignature = sig
             cachedReceiver = receiverPos
             cachedLinkCount = n
-        }
-
-        // Build link measurement vector y in R^N depending on imaging mode.
-        var y = Array(repeating: 0.0, count: n)
-        for i in 0..<n {
-            let link = links[i]
-            switch mode {
-            case .attenuation:
-                y[i] = max(0.0, link.attenuationDB)
-            case .variance:
-                y[i] = max(0.0, link.rollingVariance.squareRoot())
-            case .fused:
-                y[i] = 0.55 * max(0.0, link.attenuationDB) + 0.45 * max(0.0, link.rollingVariance.squareRoot() * 1.4)
+            if temporalField.count != m {
+                temporalField = Array(repeating: 0.0, count: m)
             }
         }
 
-        // Matrix-vector product: x = Pi * y
-        var x = Array(repeating: 0.0, count: m)
-        var maxVal = 0.0
-        var maxIdx = -1
+        // 1. Packet-rate confidence-weighted link measurement vector y in R^N
+        var y = Array(repeating: 0.0, count: n)
+        for i in 0..<n {
+            let link = links[i]
+            let rateConf = max(0.4, min(1.0, link.packetRateHz / 1.2))
+            let raw: Double
+            switch mode {
+            case .attenuation:
+                raw = max(0.0, link.attenuationDB)
+            case .variance:
+                raw = max(0.0, link.rollingVariance.squareRoot())
+            case .fused:
+                raw = 0.55 * max(0.0, link.attenuationDB) + 0.45 * max(0.0, link.rollingVariance.squareRoot() * 1.4)
+            }
+            y[i] = raw * rateConf
+        }
 
+        // Matrix-vector product: x_raw = Pi * y
+        var rawValues = Array(repeating: 0.0, count: m)
         for row in 0..<m {
             var acc = 0.0
             let rowOffset = row * n
             for col in 0..<n {
                 acc += cachedPi[rowOffset + col] * y[col]
             }
-            let clamped = max(0.0, acc)
-            x[row] = clamped
-            if clamped > maxVal {
-                maxVal = clamped
-                maxIdx = row
+            rawValues[row] = max(0.0, acc)
+        }
+
+        // 2. 3x3 separable Gaussian spatial smoothing for smooth continuous thermal contours
+        let smoothed = gaussianSmooth2D(rawValues, cols: grid.columns, rows: grid.rows)
+
+        // 3. Asymmetric temporal persistence (fast attack 0.48, smooth radar decay 0.22)
+        if temporalField.count != m {
+            temporalField = smoothed
+        } else {
+            for i in 0..<m {
+                let target = smoothed[i]
+                let prev = temporalField[i]
+                let alpha = target > prev ? 0.48 : 0.22
+                temporalField[i] = prev + alpha * (target - prev)
             }
         }
 
-        let peakPos = (maxIdx >= 0 && maxVal >= config.detectionThreshold) ? grid.center(at: maxIdx) : nil
-        let throughWall = links.contains { link in
+        var maxVal = 0.0
+        var maxIdx = -1
+        for i in 0..<m {
+            if temporalField[i] > maxVal {
+                maxVal = temporalField[i]
+                maxIdx = i
+            }
+        }
+
+        // 4. Sub-voxel centroid + Alpha-Beta Kalman target smoother + 2-frame confirmation
+        var confirmedPeak: Point2D?
+        if maxIdx >= 0 && maxVal >= config.detectionThreshold {
+            consecutiveHits = min(100, consecutiveHits + 1)
+            let subPt = subvoxelCentroid(temporalField, grid: grid, peakIndex: maxIdx)
+            let dt = max(0.05, min(1.5, timestamp - lastTrackTs))
+            lastTrackTs = timestamp
+
+            let smoothedPt: Point2D
+            if let prev = trackedPos {
+                let predX = prev.x + trackedVel.x * dt
+                let predY = prev.y + trackedVel.y * dt
+                let errX = subPt.x - predX
+                let errY = subPt.y - predY
+                let nx = predX + 0.42 * errX
+                let ny = predY + 0.42 * errY
+                trackedVel = Point2D(
+                    x: max(-2.0, min(2.0, trackedVel.x + (0.14 / dt) * errX)),
+                    y: max(-2.0, min(2.0, trackedVel.y + (0.14 / dt) * errY))
+                )
+                smoothedPt = Point2D(x: nx, y: ny)
+            } else {
+                trackedVel = .zero
+                smoothedPt = subPt
+            }
+            trackedPos = smoothedPt
+
+            if consecutiveHits >= 2 || maxVal >= config.detectionThreshold * 1.6 {
+                confirmedPeak = smoothedPt
+                if motionTrail.last.map({ $0.distance(to: smoothedPt) >= 0.08 }) ?? true {
+                    motionTrail.append(smoothedPt)
+                    if motionTrail.count > 18 {
+                        motionTrail.removeFirst(motionTrail.count - 18)
+                    }
+                }
+            }
+        } else {
+            consecutiveHits = max(0, consecutiveHits - 1)
+            if consecutiveHits == 0 {
+                trackedPos = nil
+                trackedVel = .zero
+                if !motionTrail.isEmpty {
+                    motionTrail.removeFirst()
+                }
+            }
+        }
+
+        let confidence = max(0.0, min(1.0, (maxVal - config.detectionThreshold * 0.5) / (config.detectionThreshold * 2.2)))
+        let throughWall = confirmedPeak != nil && links.contains { link in
             link.isThroughWall && link.motionZScore >= 2.5 && (link.attenuationDB >= 3.0 || link.rollingVariance >= 6.0)
         }
 
         return RTIFrame(
             timestamp: timestamp,
             grid: grid,
-            values: x,
+            values: temporalField,
             maxIntensity: maxVal,
-            peakPosition: peakPos,
+            peakPosition: confirmedPeak,
             throughWallDetected: throughWall,
             activeLinkCount: n,
-            mode: mode
+            mode: mode,
+            confidence: confidence,
+            motionTrail: motionTrail
         )
+    }
+
+    private func gaussianSmooth2D(_ values: [Double], cols: Int, rows: Int) -> [Double] {
+        guard cols >= 3, rows >= 3, values.count == cols * rows else { return values }
+        var temp = Array(repeating: 0.0, count: values.count)
+        for r in 0..<rows {
+            let base = r * cols
+            for c in 0..<cols {
+                let l = c > 0 ? values[base + c - 1] : values[base + c]
+                let m = values[base + c]
+                let ri = c + 1 < cols ? values[base + c + 1] : values[base + c]
+                temp[base + c] = 0.25 * l + 0.50 * m + 0.25 * ri
+            }
+        }
+        var out = Array(repeating: 0.0, count: values.count)
+        for r in 0..<rows {
+            for c in 0..<cols {
+                let u = r > 0 ? temp[(r - 1) * cols + c] : temp[r * cols + c]
+                let m = temp[r * cols + c]
+                let d = r + 1 < rows ? temp[(r + 1) * cols + c] : temp[r * cols + c]
+                out[r * cols + c] = 0.25 * u + 0.50 * m + 0.25 * d
+            }
+        }
+        return out
+    }
+
+    private func subvoxelCentroid(_ values: [Double], grid: VoxelGrid, peakIndex: Int) -> Point2D {
+        let pr = peakIndex / grid.columns
+        let pc = peakIndex % grid.columns
+        var sumW = 0.0
+        var sx = 0.0
+        var sy = 0.0
+        for r in max(0, pr - 1)...min(grid.rows - 1, pr + 1) {
+            for c in max(0, pc - 1)...min(grid.columns - 1, pc + 1) {
+                let idx = r * grid.columns + c
+                let w = max(0.0, values[idx])
+                let w2 = w * w
+                let pt = grid.center(at: idx)
+                sumW += w2
+                sx += w2 * pt.x
+                sy += w2 * pt.y
+            }
+        }
+        return sumW > 1e-9 ? Point2D(x: sx / sumW, y: sy / sumW) : grid.center(at: peakIndex)
     }
 
     /// Computes Pi = C_x W^T (W C_x W^T + alpha * I_N)^-1 in row-major M x N storage.

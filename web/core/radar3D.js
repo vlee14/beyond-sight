@@ -441,7 +441,24 @@ export class Radar3DRenderer {
       }
     }
 
-    // 9. 3D Peak Human-Scale Motion Column Reticle
+    // 9. 3D Glowing Kalman Motion Trail + Peak Human-Scale Column Reticle
+    if (isArmed && rtiFrame?.motionTrail?.length >= 2) {
+      const trail = rtiFrame.motionTrail;
+      for (let i = 1; i < trail.length; i++) {
+        const pA = project(toLocal3D(trail[i - 1], 0.95));
+        const pB = project(toLocal3D(trail[i], 0.95));
+        if (!pA || !pB) continue;
+        const frac = i / trail.length;
+        ctx.strokeStyle = `rgba(251, 146, 60, ${0.18 + 0.72 * frac})`;
+        ctx.lineWidth = 1.6 + 3.0 * frac;
+        ctx.lineCap = "round";
+        ctx.beginPath();
+        ctx.moveTo(pA.x, pA.y);
+        ctx.lineTo(pB.x, pB.y);
+        ctx.stroke();
+      }
+    }
+
     if (isArmed && rtiFrame?.peakPosition) {
       const base = project(toLocal3D(rtiFrame.peakPosition, 0));
       const head = project(toLocal3D(rtiFrame.peakPosition, 1.72));
@@ -456,18 +473,19 @@ export class Radar3DRenderer {
         ctx.beginPath();
         ctx.moveTo(base.x, base.y);
         ctx.lineTo(head.x, head.y);
-        ctx.strokeStyle = "rgba(248, 113, 113, 0.85)";
-        ctx.lineWidth = 2.2;
+        ctx.strokeStyle = "rgba(248, 113, 113, 0.88)";
+        ctx.lineWidth = 2.4;
         ctx.stroke();
 
         ctx.fillStyle = "#f87171";
-        ctx.beginPath(); ctx.arc(head.x, head.y, 6, 0, Math.PI * 2); ctx.fill();
+        ctx.beginPath(); ctx.arc(head.x, head.y, 6.5, 0, Math.PI * 2); ctx.fill();
 
         const d = dist2D(receiverPosition, rtiFrame.peakPosition);
+        const confPct = Math.round((rtiFrame.confidence || 0) * 100);
         ctx.font = "700 10px ui-monospace, monospace";
         ctx.fillStyle = "#fb923c";
         ctx.textAlign = "center";
-        ctx.fillText(`MOTION ${d.toFixed(1)}m`, head.x, head.y - 12);
+        ctx.fillText(`MOTION ${d.toFixed(1)}m${confPct > 0 ? ` • ${confPct}%` : ""}`, head.x, head.y - 12);
       }
     }
 

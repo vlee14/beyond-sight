@@ -32,6 +32,10 @@ let currentState = {
 // DOM Elements
 const statusDot = document.getElementById("statusDot");
 const statusLabel = document.getElementById("statusLabel");
+const motionStateChip = document.getElementById("motionStateChip");
+const coreBackendChip = document.getElementById("coreBackendChip");
+const btnToggleDrawer = document.getElementById("btnToggleDrawer");
+const inspectorDrawer = document.getElementById("inspectorDrawer");
 const btnModeReplay = document.getElementById("btnModeReplay");
 const btnModeLive = document.getElementById("btnModeLive");
 const replaySourceControls = document.getElementById("replaySourceControls");
@@ -216,10 +220,27 @@ function drawOscilloscope(link) {
   ctx.beginPath(); ctx.moveTo(0, by); ctx.lineTo(w, by); ctx.stroke();
   ctx.restore();
 
-  // Trace
+  // Smooth filled gradient under RSSI trace
   const hist = link.recentRSSIHistory;
-  ctx.strokeStyle = link.motionZScore >= 2.5 ? "#f87171" : "#22d3ee";
-  ctx.lineWidth = 2;
+  const strokeColor = link.motionZScore >= 2.5 ? "#f87171" : "#22d3ee";
+  const areaGrad = ctx.createLinearGradient(0, 0, 0, h);
+  areaGrad.addColorStop(0, link.motionZScore >= 2.5 ? "rgba(248,113,113,0.32)" : "rgba(34,211,238,0.28)");
+  areaGrad.addColorStop(1, "rgba(6,11,19,0.0)");
+
+  ctx.beginPath();
+  for (let i = 0; i < hist.length; i++) {
+    const x = (w * i) / Math.max(1, hist.length - 1);
+    const y = yPos(hist[i]);
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.lineTo(w, h);
+  ctx.lineTo(0, h);
+  ctx.closePath();
+  ctx.fillStyle = areaGrad;
+  ctx.fill();
+
+  ctx.strokeStyle = strokeColor;
+  ctx.lineWidth = 2.2;
   ctx.beginPath();
   for (let i = 0; i < hist.length; i++) {
     const x = (w * i) / Math.max(1, hist.length - 1);
@@ -235,14 +256,20 @@ function updateInspectorUI() {
   const links = currentState.links || [];
   const wallCount = currentState.floorPlan?.walls?.length || 0;
   const peak = frame?.maxIntensity || 0;
+  const confPct = Math.round((frame?.confidence || Math.min(1, peak / 1.4)) * 100);
   const tw = frame?.throughWallDetected;
 
-  hudWalls.textContent = `${wallCount} walls`;
-  hudAnchors.textContent = `${links.length} anchors`;
-  hudPeak.textContent = `Peak ${peak.toFixed(2)}`;
+  hudWalls.textContent = `${wallCount}`;
+  hudAnchors.textContent = `${links.length}`;
+  hudPeak.textContent = `${confPct}%`;
   anchorCountMeta.textContent = `${links.length}`;
 
-  statusDot.className = "brand-icon" + (tw ? " wall" : peak >= 0.45 ? " motion" : "");
+  const cls = tw ? " wall" : peak >= 0.45 ? " motion" : "";
+  statusDot.className = "brand-icon" + cls;
+  if (motionStateChip) {
+    motionStateChip.className = "state-chip" + cls;
+    motionStateChip.textContent = tw ? "THROUGH-WALL" : peak >= 0.45 ? "MOTION" : "QUIET";
+  }
 
   if (!selectedEmitterID || !links.some((l) => l.emitterID === selectedEmitterID)) {
     selectedEmitterID = links[0]?.emitterID || null;
@@ -253,12 +280,14 @@ function updateInspectorUI() {
     const row = document.createElement("div");
     row.className = "anchor-item" + (link.emitterID === selectedEmitterID ? " selected" : "");
     const zColor = link.motionZScore >= 2.5 ? "#f87171" : link.motionZScore >= 1.6 ? "#fb923c" : "#22d3ee";
+    const barPct = Math.min(100, Math.round((link.motionZScore / 4.0) * 100));
     row.innerHTML = `
       <div>
         <div class="anchor-name">${link.emitterName}</div>
         <div class="anchor-sub">${link.rawRSSI.toFixed(0)} dBm • σ ${Math.sqrt(link.rollingVariance || 0).toFixed(1)} dB • ${link.wallCrossings}w</div>
       </div>
       <div class="anchor-z" style="color:${zColor}">Z ${link.motionZScore.toFixed(1)}</div>
+      <div class="anchor-heatbar" style="width:${barPct}%;background:${zColor}"></div>
     `;
     row.addEventListener("click", () => {
       selectedEmitterID = link.emitterID;
@@ -387,8 +416,14 @@ function tick(nowMs) {
   requestAnimationFrame(tick);
 }
 
+btnToggleDrawer?.addEventListener("click", () => {
+  inspectorDrawer?.classList.toggle("collapsed");
+});
+
 initCoreBackend().then(({ label }) => {
-  console.info("Beyond Sight Core Backend:", label);
+  if (coreBackendChip) {
+    coreBackendChip.textContent = label.includes("WASM") ? "RUST WASM" : "JS CORE";
+  }
   refreshCaptures(true);
 });
 requestAnimationFrame(tick);

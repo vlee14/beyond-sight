@@ -242,6 +242,8 @@ impl CoreState {
                 through_wall_detected: false,
                 active_link_count: links.len(),
                 mode: mode.to_string(),
+                confidence: 0.0,
+                motion_trail: Vec::new(),
             }
         };
 

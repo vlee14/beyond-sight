@@ -99,10 +99,10 @@ public final class RFLinkProcessor {
 
         if var buf = buffers[emitterID] {
             buf.rawTriplet.append(rssi)
-            if buf.rawTriplet.count > 3 {
-                buf.rawTriplet.removeFirst(buf.rawTriplet.count - 3)
+            if buf.rawTriplet.count > 5 {
+                buf.rawTriplet.removeFirst(buf.rawTriplet.count - 5)
             }
-            let filtered = Self.median(buf.rawTriplet)
+            let filtered = Self.hampelFilter(buf.rawTriplet, latest: rssi)
 
             buf.samples.append((timestamp, filtered))
             if buf.samples.count > maxHistoryPoints {
@@ -111,7 +111,7 @@ public final class RFLinkProcessor {
 
             if !buf.isBaselineLocked && phoneIsStationary {
                 let delta = filtered - buf.baselineMean
-                let effectiveAlpha = abs(delta) > 4.0 ? baselineAlpha * 0.15 : baselineAlpha
+                let effectiveAlpha = abs(delta) > 4.0 ? baselineAlpha * 0.12 : baselineAlpha
                 buf.baselineMean += effectiveAlpha * delta
                 let instVar = delta * delta
                 buf.baselineVariance = (1.0 - effectiveAlpha) * buf.baselineVariance + effectiveAlpha * min(instVar, 36.0)
@@ -133,6 +133,18 @@ public final class RFLinkProcessor {
         let sorted = values.sorted()
         guard !sorted.isEmpty else { return -80.0 }
         return sorted[sorted.count / 2]
+    }
+
+    /// 5-sample Hampel MAD outlier filter suppressing BLE ch 37/38/39 spikes while keeping body shadow steps.
+    private static func hampelFilter(_ window: [Double], latest: Double) -> Double {
+        guard window.count >= 3 else { return latest }
+        let med = median(window)
+        let devs = window.map { abs($0 - med) }
+        let mad = max(1.5, median(devs) * 1.4826)
+        if abs(latest - med) > 2.5 * mad {
+            return med
+        }
+        return 0.6 * latest + 0.4 * med
     }
 
     /// Evaluates current RF link states for all positioned stationary anchors.
@@ -167,8 +179,7 @@ public final class RFLinkProcessor {
             let attenuation = max(0.0, buf.baselineMean - mean)
             let noiseStd = max(1.6, buf.baselineVariance.squareRoot())
             let shadowZ = attenuation / noiseStd
-            let varianceZ = variance.squareRoot() / noiseStd
-            let motionZ = max(shadowZ, varianceZ * 1.1)
+            let staLta = variance.squareRoot() / noiseStd
 
             let duration: TimeInterval
             if let firstTs = activeWindow.first?.timestamp, activeWindow.count >= 2 {
@@ -177,6 +188,8 @@ public final class RFLinkProcessor {
                 duration = varianceWindowSeconds
             }
             let rate = Double(activeWindow.count) / duration
+            let rateConfidence = max(0.45, min(1.0, rate / 1.2))
+            let motionZ = max(shadowZ, staLta * 1.08) * rateConfidence
             let crossings = floorPlan.wallCrossings(from: emitterPos, to: receiverPosition).count
 
             states.append(

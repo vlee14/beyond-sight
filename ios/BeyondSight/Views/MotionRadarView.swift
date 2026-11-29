@@ -1,9 +1,8 @@
 import SwiftUI
+import UIKit
 import BeyondSightPhysics
 
-/// Tab 1: Minimalist Live Apartment RF Motion Radar.
-/// Keeps the main screen calm and visual while putting the full Oscilloscope,
-/// Path-Loss Fit, and PC Companion Sync 1 tap away in a slide-up sheet.
+/// Tab 1: Full-Bleed Glassmorphic 2D / 3D Spatial RF Motion Radar.
 struct MotionRadarView: View {
     @EnvironmentObject private var appState: AppState
     @State private var is3DMode: Bool = true
@@ -12,164 +11,207 @@ struct MotionRadarView: View {
     @State private var showingLabSheet: Bool = false
 
     var body: some View {
-        NavigationStack {
-            VStack(spacing: 12) {
-                // 1. Minimal Single-Line Status Pill
-                topStatusHUD
+        ZStack {
+            // 1. Edge-to-Edge Spatial Radar Canvas (3D SceneKit or 2D Blueprint)
+            Group {
+                if is3DMode {
+                    FloorPlan3DSceneView(
+                        floorPlan: appState.floorPlan,
+                        rtiFrame: appState.rtiFrame,
+                        links: appState.activeLinks,
+                        emitters: appState.visibleMapEmitters,
+                        receiverPosition: appState.receiverPosition,
+                        isArmed: appState.motionGate.isStationary
+                    )
+                } else {
+                    FloorPlanCanvasView(
+                        floorPlan: appState.floorPlan,
+                        rtiFrame: appState.rtiFrame,
+                        links: appState.activeLinks,
+                        emitters: appState.visibleMapEmitters,
+                        receiverPosition: appState.receiverPosition,
+                        trajectory: appState.poseTracker.trajectory,
+                        showHeatmap: true,
+                        showFresnelZones: showFresnel,
+                        showAllLabels: showAllLabels,
+                        showRadarPulse: true
+                    )
+                }
+            }
+            .ignoresSafeArea(edges: .top)
 
-                // 2. Full-Height Calm 2D / 3D Radar Canvas
-                ZStack {
-                    if is3DMode {
-                        FloorPlan3DSceneView(
-                            floorPlan: appState.floorPlan,
-                            rtiFrame: appState.rtiFrame,
-                            links: appState.activeLinks,
-                            emitters: appState.visibleMapEmitters,
-                            receiverPosition: appState.receiverPosition,
-                            isArmed: appState.motionGate.isStationary
-                        )
-                        .clipShape(RoundedRectangle(cornerRadius: 20))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 20)
-                                .stroke(Color.cyan.opacity(0.28), lineWidth: 1)
-                        )
-                    } else {
-                        FloorPlanCanvasView(
-                            floorPlan: appState.floorPlan,
-                            rtiFrame: appState.rtiFrame,
-                            links: appState.activeLinks,
-                            emitters: appState.visibleMapEmitters,
-                            receiverPosition: appState.receiverPosition,
-                            trajectory: appState.poseTracker.trajectory,
-                            showHeatmap: true,
-                            showFresnelZones: showFresnel,
-                            showAllLabels: showAllLabels,
-                            showRadarPulse: true
-                        )
+            // 2. Floating Glassmorphic HUD Overlay
+            VStack(spacing: 10) {
+                // Top Glass Bar: Status + Confidence Ring + 2D/3D + Menu
+                HStack(spacing: 10) {
+                    topStatusGlassPill
+
+                    Spacer(minLength: 4)
+
+                    // 2D / 3D Segmented Glass Switcher
+                    HStack(spacing: 2) {
+                        dimensionButton(title: "2D", active: !is3DMode) { is3DMode = false }
+                        dimensionButton(title: "3D", active: is3DMode) { is3DMode = true }
                     }
+                    .padding(3)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.8))
 
-                    // Top-left 2D / 3D toggle + Top-right options menu
-                    VStack {
-                        HStack {
-                            HStack(spacing: 2) {
-                                Button("2D") { is3DMode = false }
-                                    .font(.caption.weight(.bold))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(!is3DMode ? Color.cyan.opacity(0.28) : Color.clear, in: Capsule())
-                                    .foregroundStyle(!is3DMode ? .cyan : .secondary)
-
-                                Button("3D") { is3DMode = true }
-                                    .font(.caption.weight(.bold))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(is3DMode ? Color.cyan.opacity(0.28) : Color.clear, in: Capsule())
-                                    .foregroundStyle(is3DMode ? .cyan : .secondary)
-                            }
-                            .padding(3)
-                            .background(.ultraThinMaterial, in: Capsule())
-
-                            Spacer()
-
-                            Menu {
-                                Toggle("Show Fresnel Zones", isOn: $showFresnel)
-                                Toggle("Show Device Labels", isOn: $showAllLabels)
-                                Divider()
-                                Picker("RTI Mode", selection: $appState.rtiMode) {
-                                    ForEach(RTIMode.allCases, id: \.self) { mode in
-                                        Text(mode.rawValue).tag(mode)
-                                    }
-                                }
-                            } label: {
-                                Image(systemName: "ellipsis.circle.fill")
-                                    .font(.title3)
-                                    .foregroundStyle(.white.opacity(0.85))
+                    Menu {
+                        Toggle("Show Fresnel Zones", isOn: $showFresnel)
+                        Toggle("Show Device Labels", isOn: $showAllLabels)
+                        Divider()
+                        Picker("RTI Mode", selection: $appState.rtiMode) {
+                            ForEach(RTIMode.allCases, id: \.self) { mode in
+                                Text(mode.rawValue).tag(mode)
                             }
                         }
-                        .padding(12)
-
-                        if let toast = appState.toastMessage {
-                            Text(toast)
-                                .font(.caption.weight(.semibold))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                                .background(.ultraThinMaterial, in: Capsule())
-                        }
-                        Spacer()
+                    } label: {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 34, height: 34)
+                            .background(.ultraThinMaterial, in: Circle())
+                            .overlay(Circle().stroke(Color.white.opacity(0.14), lineWidth: 0.8))
                     }
                 }
-                .frame(maxHeight: .infinity)
+                .padding(.horizontal, 14)
+                .padding(.top, 6)
 
-                // 3. Clean 2-Button Bottom Bar
+                if let toast = appState.toastMessage {
+                    Text(toast)
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(Capsule().stroke(Color.cyan.opacity(0.45), lineWidth: 1))
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+
+                Spacer()
+
+                // Floating Bottom Glass Action Dock
                 HStack(spacing: 10) {
                     Button {
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                         if appState.isBaselinesLocked {
                             appState.unlockAdaptiveBaseline()
                         } else {
                             appState.saveAndLockBaseline()
                         }
                     } label: {
-                        Label(
-                            appState.isBaselinesLocked ? "Baseline Saved" : "Save Baseline",
-                            systemImage: appState.isBaselinesLocked ? "checkmark.shield.fill" : "scope"
-                        )
-                        .font(.subheadline.weight(.semibold))
+                        HStack(spacing: 7) {
+                            Image(systemName: appState.isBaselinesLocked ? "checkmark.shield.fill" : "scope")
+                            Text(appState.isBaselinesLocked ? "Baseline Saved" : "Save Baseline")
+                                .fontWeight(.semibold)
+                        }
+                        .font(.subheadline)
+                        .foregroundStyle(appState.isBaselinesLocked ? Color.black : Color.black)
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 5)
+                        .padding(.vertical, 11)
+                        .background(
+                            LinearGradient(
+                                colors: appState.isBaselinesLocked
+                                    ? [Color.mint, Color(red: 0.18, green: 0.85, blue: 0.68)]
+                                    : [Color.cyan, Color(red: 0.22, green: 0.74, blue: 0.98)],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            ),
+                            in: Capsule()
+                        )
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(appState.isBaselinesLocked ? .mint : .cyan)
+                    .buttonStyle(.plain)
 
                     Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         showingLabSheet = true
                     } label: {
-                        Label("Signals & Sync", systemImage: "waveform.path.ecg")
-                            .font(.subheadline.weight(.semibold))
-                            .padding(.vertical, 5)
+                        HStack(spacing: 6) {
+                            Image(systemName: "waveform.path.ecg")
+                            Text("Signals")
+                                .fontWeight(.semibold)
+                        }
+                        .font(.subheadline)
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 11)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 1))
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.plain)
                 }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 12)
             }
-            .padding(.horizontal)
-            .padding(.bottom, 8)
-            .navigationTitle("Beyond Sight")
-            .navigationBarTitleDisplayMode(.inline)
-            .sheet(isPresented: $showingLabSheet) {
-                PhysicsLabView()
-                    .environmentObject(appState)
-            }
+        }
+        .sheet(isPresented: $showingLabSheet) {
+            PhysicsLabView()
+                .environmentObject(appState)
         }
     }
 
-    private var topStatusHUD: some View {
+    private func dimensionButton(title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            withAnimation(.easeInOut(duration: 0.2)) { action() }
+        } label: {
+            Text(title)
+                .font(.caption.weight(.bold))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(active ? Color.cyan.opacity(0.28) : Color.clear, in: Capsule())
+                .foregroundStyle(active ? .cyan : .secondary)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var topStatusGlassPill: some View {
         let isStill = appState.motionGate.isStationary
         let throughWall = isStill && (appState.rtiFrame?.throughWallDetected ?? false)
-        let intensity = isStill ? (appState.rtiFrame?.maxIntensity ?? 0.0) : 0.0
-        let hasMotion = intensity >= 0.45
+        let confidence = isStill ? (appState.rtiFrame?.confidence ?? 0.0) : appState.motionGate.stillProgress
+        let hasMotion = isStill && (appState.rtiFrame?.peakPosition != nil)
         let accent: Color = !isStill ? .cyan : (throughWall ? .red : (hasMotion ? .orange : .mint))
 
         return HStack(spacing: 10) {
-            Circle()
-                .fill(accent)
-                .frame(width: 10, height: 10)
-                .shadow(color: accent.opacity(0.8), radius: 5)
+            // Circular Progress / Confidence Ring
+            ZStack {
+                Circle()
+                    .stroke(accent.opacity(0.22), lineWidth: 2.5)
+                    .frame(width: 24, height: 24)
+                Circle()
+                    .trim(from: 0, to: CGFloat(max(0.08, min(1.0, confidence))))
+                    .stroke(accent, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                    .frame(width: 24, height: 24)
+                Circle()
+                    .fill(accent)
+                    .frame(width: 7, height: 7)
+            }
 
-            Text(
-                !isStill
-                    ? (appState.motionGate.stillProgress > 0.05 ? "Stabilizing…" : "Set Phone Still")
-                    : (throughWall ? "Through-Wall Motion" : (hasMotion ? "Motion Detected" : "Room Quiet"))
-            )
-            .font(.subheadline.weight(.bold))
-            .foregroundStyle(accent)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(
+                    !isStill
+                        ? (appState.motionGate.stillProgress > 0.05 ? "Stabilizing…" : "Set Phone Still")
+                        : (throughWall ? "Through-Wall" : (hasMotion ? "Motion" : "Room Quiet"))
+                )
+                .font(.caption.weight(.bold))
+                .foregroundStyle(accent)
 
-            Spacer()
-
-            Text("\(appState.activeLinks.count) anchors")
-                .font(.caption.monospacedDigit())
+                Text(
+                    hasMotion
+                        ? "\(Int(confidence * 100))% conf • \(appState.activeLinks.count) links"
+                        : "\(appState.activeLinks.count) anchors"
+                )
+                .font(.system(size: 10, design: .monospaced))
                 .foregroundStyle(.secondary)
+            }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(
+            Capsule()
+                .stroke(throughWall ? Color.red.opacity(0.65) : Color.white.opacity(0.14), lineWidth: 1)
+        )
     }
 }

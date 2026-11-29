@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import BeyondSightPhysics
 
 /// Tab 2: Clean RoomPlan / ARKit Apartment Mapper & Emitter Arrangement Manager.
@@ -109,6 +110,7 @@ struct ScanAndMapView: View {
                             showRadarPulse: false,
                             onTapFloorPoint: { pt in
                                 if let selID = appState.selectedEmitterID {
+                                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                                     appState.pinEmitter(id: selID, at: pt)
                                 }
                             }
@@ -217,7 +219,10 @@ struct ScanAndMapView: View {
             }
             .buttonStyle(.plain)
 
+            signalBarsView(rssi: emitter.lastRSSI)
+
             Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 appState.toggleAnchorStatus(id: emitter.id)
             } label: {
                 Image(systemName: emitter.isStationaryAnchor ? "pin.fill" : "pin.slash")
@@ -232,6 +237,17 @@ struct ScanAndMapView: View {
                 .fill(isSelected ? Color.cyan.opacity(0.14) : Color.white.opacity(0.03))
                 .overlay(RoundedRectangle(cornerRadius: 12).stroke(isSelected ? Color.cyan.opacity(0.7) : Color.clear, lineWidth: 1))
         )
+    }
+
+    private func signalBarsView(rssi: Double) -> some View {
+        let level: Int = rssi >= -58 ? 4 : (rssi >= -68 ? 3 : (rssi >= -78 ? 2 : 1))
+        return HStack(alignment: .bottom, spacing: 2) {
+            ForEach(1...4, id: \.self) { bar in
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(bar <= level ? Color.cyan : Color.white.opacity(0.14))
+                    .frame(width: 3, height: CGFloat(4 + bar * 3))
+            }
+        }
     }
 
     private func iconForKind(_ kind: EmitterKind) -> String {

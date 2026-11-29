@@ -3,10 +3,11 @@ use crate::geometry::wall_crossings;
 use crate::types::{FloorPlan, Point2D, RFEmitter, RFLinkState, SavedLinkBaseline};
 
 struct LinkBuffer {
-    raw_triplet: Vec<f64>,
+    raw_window: Vec<f64>,
     samples: Vec<(f64, f64)>,
     baseline_mean: f64,
     baseline_variance: f64,
+    fast_ema: f64,
     is_locked: bool,
 }
 
@@ -73,10 +74,11 @@ impl RFLinkProcessor {
             self.buffers.insert(
                 item.emitter_id.clone(),
                 LinkBuffer {
-                    raw_triplet: Vec::new(),
+                    raw_window: Vec::new(),
                     samples: Vec::new(),
                     baseline_mean: item.baseline_mean,
                     baseline_variance: item.baseline_variance.max(1.2),
+                    fast_ema: item.baseline_mean,
                     is_locked: item.is_locked,
                 },
             );
@@ -89,16 +91,19 @@ impl RFLinkProcessor {
         }
 
         if let Some(buf) = self.buffers.get_mut(emitter_id) {
-            buf.raw_triplet.push(rssi);
-            if buf.raw_triplet.len() > 3 {
-                buf.raw_triplet.remove(0);
+            buf.raw_window.push(rssi);
+            if buf.raw_window.len() > 5 {
+                buf.raw_window.remove(0);
             }
+            // 5-sample Hampel MAD filter: clamps impossible single-packet BLE channel fades
+            // while preserving sustained human body shadowing.
             let val = if self.use_median3 {
-                median(&buf.raw_triplet)
+                hampel_filter(&buf.raw_window, rssi)
             } else {
                 rssi
             };
 
+            buf.fast_ema = 0.45 * val + 0.55 * buf.fast_ema;
             buf.samples.push((timestamp, val));
             if buf.samples.len() > self.max_history_points {
                 let drop_n = buf.samples.len() - self.max_history_points;
@@ -108,7 +113,7 @@ impl RFLinkProcessor {
             if !buf.is_locked && phone_stationary {
                 let delta = val - buf.baseline_mean;
                 let alpha = if delta.abs() > 4.0 {
-                    self.baseline_alpha * 0.15
+                    self.baseline_alpha * 0.12
                 } else {
                     self.baseline_alpha
                 };
@@ -121,10 +126,11 @@ impl RFLinkProcessor {
             self.buffers.insert(
                 emitter_id.to_string(),
                 LinkBuffer {
-                    raw_triplet: vec![rssi],
+                    raw_window: vec![rssi],
                     samples: vec![(timestamp, rssi)],
                     baseline_mean: rssi,
                     baseline_variance: 2.5,
+                    fast_ema: rssi,
                     is_locked: false,
                 },
             );
@@ -168,12 +174,17 @@ impl RFLinkProcessor {
 
             let attenuation = (buf.baseline_mean - mean).max(0.0);
             let noise_std = buf.baseline_variance.sqrt().max(self.noise_floor_db);
-            let motion_z = (attenuation / noise_std).max((variance.sqrt() / noise_std) * 1.1);
+            // STA/LTA normalized variance score suppresses chronically noisy beacons
+            let sta_lta = variance.sqrt() / noise_std;
+            let shadow_z = attenuation / noise_std;
             let span = if active.len() >= 2 {
                 (latest_ts - active[0].0).max(0.2)
             } else {
                 self.variance_window_seconds
             };
+            let pkt_rate = active.len() as f64 / span;
+            let rate_confidence = (pkt_rate / 1.2).clamp(0.45, 1.0);
+            let motion_z = shadow_z.max(sta_lta * 1.08) * rate_confidence;
             let (crossings, _) = wall_crossings(pos, receiver, plan);
             let link_dist = pos.distance(receiver).max(0.2);
 
@@ -219,4 +230,19 @@ fn median(values: &[f64]) -> f64 {
     let mut s = values.to_vec();
     s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     s[s.len() / 2]
+}
+
+fn hampel_filter(window: &[f64], latest: f64) -> f64 {
+    if window.len() < 3 {
+        return latest;
+    }
+    let med = median(window);
+    let devs: Vec<f64> = window.iter().map(|v| (v - med).abs()).collect();
+    let mad = (median(&devs) * 1.4826).max(1.5);
+    if (latest - med).abs() > 2.5 * mad {
+        med
+    } else {
+        // Blend lightly toward median to damp 3-channel BLE ripple while keeping sharp step response
+        0.6 * latest + 0.4 * med
+    }
 }
