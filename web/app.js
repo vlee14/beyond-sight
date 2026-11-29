@@ -1,6 +1,7 @@
 import { RadarCanvasRenderer } from "./core/radarCanvas.js";
 import { Radar3DRenderer } from "./core/radar3D.js";
 import { ReplayEngine } from "./core/replayEngine.js";
+import { initCoreBackend } from "./core/coreBridge.js";
 
 const radarCanvas = document.getElementById("radarCanvas");
 const scopeCanvas = document.getElementById("scopeCanvas");
@@ -386,5 +387,8 @@ function tick(nowMs) {
   requestAnimationFrame(tick);
 }
 
-refreshCaptures(true);
+initCoreBackend().then(({ label }) => {
+  console.info("Beyond Sight Core Backend:", label);
+  refreshCaptures(true);
+});
 requestAnimationFrame(tick);

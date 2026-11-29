@@ -36,3 +36,13 @@ Desktop.ini
 .env
 logs/
 dist/
+
+# Rust Core & Generated Cross-Platform Bindings
+core/beyond-sight-core/target/
+ios/GeneratedCore/
+android/.gradle/
+android/build/
+android/app/build/
+android/app/src/main/jniLibs/
+android/app/src/main/java/uniffi/
+web/core/wasm/

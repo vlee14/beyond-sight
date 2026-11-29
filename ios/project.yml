@@ -17,8 +17,11 @@ targets:
     deploymentTarget: "17.0"
     sources:
       - path: BeyondSight
+      - path: GeneratedCore/beyond_sight_core.swift
     dependencies:
       - package: BeyondSightPhysics
+      - framework: GeneratedCore/BeyondSightCoreFFI.xcframework
+        embed: false
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.beyondsight.app

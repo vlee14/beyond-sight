@@ -12,6 +12,7 @@ import {
   createVoxelGrid,
   floorPlanBounds
 } from "./physics.js";
+import { getCoreBackend } from "./coreBridge.js";
 
 export class ReplayEngine {
   constructor() {
@@ -22,6 +23,7 @@ export class ReplayEngine {
     this.currentTime = 0;
     this.cursor = 0;
 
+    this.wasmEngine = null;
     this.processor = new RFLinkProcessor();
     this.solver = new RTISolver();
     this.emitterMap = new Map();
@@ -75,6 +77,26 @@ export class ReplayEngine {
 
   seek(targetTime) {
     const clamped = Math.max(this.tStart, Math.min(this.tEnd, targetTime));
+    const { wasm } = getCoreBackend();
+    if (wasm && typeof wasm.BeyondSightEngine === "function") {
+      if (this.wasmEngine && typeof this.wasmEngine.free === "function") {
+        this.wasmEngine.free();
+      }
+      this.wasmEngine = new wasm.BeyondSightEngine();
+      this.wasmEngine.configure(this.params.useMedian3, this.params.minRSSI, this.params.noiseFloorDB);
+      if (this.snapshot) {
+        this.wasmEngine.import_workspace_json(JSON.stringify({
+          schemaVersion: 1,
+          floorPlan: this.snapshot.floorPlan || { walls: [], doors: [], objects: [] },
+          receiverPosition: this.snapshot.receiverPosition || { x: 0, y: 0 },
+          emitters: this.snapshot.emitters || [],
+          baselines: this.snapshot.baselines || []
+        }));
+      }
+    } else {
+      this.wasmEngine = null;
+    }
+
     this.processor = new RFLinkProcessor({
       useMedian3: this.params.useMedian3,
       noiseFloorDB: this.params.noiseFloorDB
@@ -116,13 +138,28 @@ export class ReplayEngine {
     while (this.cursor < this.bleEvents.length && this.bleEvents[this.cursor].ts <= this.currentTime) {
       const evt = this.bleEvents[this.cursor++];
       this.receiverPosition = { x: evt.rxX, y: evt.rxY };
-      let em = this.emitterMap.get(evt.id);
-      if (em) {
-        em.lastRSSI = evt.rssi;
-        em.lastSeenTs = evt.ts;
-        em.sampleCount += 1;
+      if (this.wasmEngine) {
+        this.wasmEngine.set_receiver_position(evt.rxX, evt.rxY);
+        this.wasmEngine.ingest_sample(
+          evt.id,
+          evt.name || "RF Beacon",
+          evt.vendor || "Unknown",
+          evt.kind || "RF Beacon",
+          evt.rssi,
+          evt.tx ?? -59.0,
+          evt.tx !== undefined && evt.tx !== null,
+          evt.ts,
+          evt.still !== false
+        );
+      } else {
+        let em = this.emitterMap.get(evt.id);
+        if (em) {
+          em.lastRSSI = evt.rssi;
+          em.lastSeenTs = evt.ts;
+          em.sampleCount += 1;
+        }
+        this.processor.ingest(evt.id, evt.rssi, evt.ts, evt.still !== false);
       }
-      this.processor.ingest(evt.id, evt.rssi, evt.ts, evt.still !== false);
     }
     return this.evaluate();
   }
@@ -148,6 +185,20 @@ export class ReplayEngine {
   }
 
   evaluate() {
+    if (this.wasmEngine) {
+      const payload = JSON.parse(this.wasmEngine.tick_rti_json(this.params.rtiMode, this.currentTime, true));
+      return {
+        floorPlan: payload.floorPlan,
+        receiverPosition: payload.receiverPosition,
+        emitters: payload.emitters || [],
+        links: payload.activeLinks || [],
+        rtiFrame: payload.rtiFrame,
+        currentTime: this.currentTime,
+        duration: Math.max(0, this.tEnd - this.tStart),
+        elapsed: Math.max(0, this.currentTime - this.tStart)
+      };
+    }
+
     const floorPlan = this.snapshot?.floorPlan || { walls: [], doors: [], objects: [] };
     const anchors = this.getActiveAnchors();
     const links = this.processor.evaluateLinks(anchors, this.receiverPosition, floorPlan, this.currentTime);

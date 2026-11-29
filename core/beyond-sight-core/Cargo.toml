@@ -1,0 +1,26 @@
+[package]
+name = "beyond_sight_core"
+version = "0.2.0"
+edition = "2021"
+description = "Shared passive RF spatial sensing, localization, and Radio Tomographic Imaging core for iOS, Android, and WebAssembly."
+
+[lib]
+name = "beyond_sight_core"
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["uniffi-cli"]
+
+[features]
+default = ["uniffi-native"]
+uniffi-native = ["dep:uniffi"]
+uniffi-cli = ["uniffi-native", "uniffi/cli"]
+wasm = ["dep:wasm-bindgen"]
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+uniffi = { version = "0.28", optional = true }
+wasm-bindgen = { version = "0.2", optional = true }

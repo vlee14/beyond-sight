@@ -595,6 +595,7 @@ final class AppState: ObservableObject {
     private func refreshCachedSyncPayloads() {
         struct StatusDTO: Codable {
             let ok: Bool
+            let coreVersion: String
             let timestamp: Date
             let bleState: String
             let packetsPerSecond: Double
@@ -624,6 +625,7 @@ final class AppState: ObservableObject {
 
         let status = StatusDTO(
             ok: true,
+            coreVersion: beyondSightCoreVersion(),
             timestamp: Date(),
             bleState: bleScanner.authorizationState,
             packetsPerSecond: bleScanner.packetsPerSecond,
