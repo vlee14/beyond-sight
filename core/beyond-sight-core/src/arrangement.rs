@@ -106,8 +106,18 @@ impl EmitterArrangementTracker {
 
         if std_dev >= self.active_motion_std_threshold_db {
             st.calm_since = None;
+            // Fixed infrastructure & smart-home devices don't walk around on their own;
+            // high RSSI volatility on them is human motion crossing the link.
+            let is_fixed_infra = matches!(
+                emitter.kind.as_str(),
+                "Smart TV" | "Smart Speaker" | "Smart Light" | "IoT Plug / Hub" | "Router / Mesh" | "Wi-Fi AP" | "ESP32-S3 CSI"
+            );
+            if is_fixed_infra {
+                st.high_variance_since = None;
+                return None;
+            }
             let since = *st.high_variance_since.get_or_insert(timestamp);
-            if timestamp - since >= 6.0 {
+            if timestamp - since >= 10.0 && std_dev >= 10.5 {
                 st.shifted_since = None;
                 if emitter.mobility != "Moving" {
                     return Some(ArrangementUpdate {

@@ -273,17 +273,23 @@ final class AppState: ObservableObject {
     }
 
     /// Stationary in-space anchors fed into RTI.
-    /// Filters out distant weak beacons (< -78 dBm) unless explicitly pinned,
-    /// and prefers named devices over anonymous BLE MACs for a clean, reliable sensor mesh.
+    /// Filters out distant weak beacons (< -78 dBm) or out-of-bounds relics unless explicitly pinned,
+    /// and prefers high-rate named smart-home devices over sparse anonymous BLE MACs.
     var stationaryAnchors: [RFEmitter] {
         let now = Date()
+        let mapBounds = floorPlan.walls.isEmpty ? nil : floorPlan.bounds(padding: 4.0)
         let fresh = emitters.values.filter { emitter in
             let isStrongNearby = emitter.lastRSSI >= -78.0 && emitter.sampleCount >= 4
-            let eligible = emitter.isUserLocked || (emitter.isStationaryAnchor && isStrongNearby)
+            let inBounds: Bool
+            if let b = mapBounds, let p = emitter.position, !emitter.isUserLocked {
+                inBounds = p.x >= b.minX && p.x <= b.maxX && p.y >= b.minY && p.y <= b.maxY
+            } else {
+                inBounds = emitter.position != nil
+            }
+            let eligible = emitter.isUserLocked || (emitter.isStationaryAnchor && isStrongNearby && inBounds)
             return eligible &&
                 emitter.mobility != .mobile &&
-                emitter.position != nil &&
-                now.timeIntervalSince(emitter.lastSeen) < 25.0
+                now.timeIntervalSince(emitter.lastSeen) < 20.0
         }
         return Array(
             fresh.sorted { lhs, rhs in
@@ -291,6 +297,9 @@ final class AppState: ObservableObject {
                 let lhsNamed = !lhs.name.hasPrefix("RF Beacon") && !lhs.name.hasPrefix("BLE 0x")
                 let rhsNamed = !rhs.name.hasPrefix("RF Beacon") && !rhs.name.hasPrefix("BLE 0x")
                 if lhsNamed != rhsNamed { return lhsNamed }
+                if abs(lhs.sampleCount - rhs.sampleCount) >= 5 {
+                    return lhs.sampleCount > rhs.sampleCount
+                }
                 return lhs.lastRSSI > rhs.lastRSSI
             }.prefix(10)
         )
@@ -324,7 +333,22 @@ final class AppState: ObservableObject {
         receiverPosition = saved.receiverPosition
         mapSavedAt = saved.savedAt
         baselineSavedAt = saved.baselineSavedAt
-        liveEmitters = Dictionary(uniqueKeysWithValues: saved.emitters.map { ($0.id, $0) })
+        // Restore saved emitters & softly clamp any legacy out-of-bounds coordinates
+        let fpBounds = saved.floorPlan.walls.isEmpty ? nil : saved.floorPlan.bounds(padding: 3.0)
+        liveEmitters = Dictionary(uniqueKeysWithValues: saved.emitters.map { em in
+            var copy = em
+            if let b = fpBounds, let p = copy.position, !copy.isUserLocked {
+                copy.position = Point2D(
+                    x: max(b.minX, min(b.maxX, p.x)),
+                    y: max(b.minY, min(b.maxY, p.y))
+                )
+            }
+            // Clear stale "Moving" state on fixed infrastructure from older captures
+            if copy.kind.likelyStationary && copy.mobility == .mobile {
+                copy.mobility = .stationary
+            }
+            return (copy.id, copy)
+        })
         emitters = liveEmitters
         linkProcessor.restoreBaselines(saved.baselines)
         isBaselinesLocked = saved.baselines.contains(where: \.isLocked)

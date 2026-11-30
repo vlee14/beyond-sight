@@ -108,8 +108,9 @@ final class BeyondSightRoomCaptureCoordinator: NSObject, RoomCaptureViewDelegate
         poseTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in
             guard let self, let frame = self.captureView?.captureSession.arSession.currentFrame else { return }
             let t = frame.camera.transform
-            let pt = Point2D(x: Double(t.columns.3.x), y: Double(t.columns.3.z))
-            let heading = atan2(-Double(t.columns.2.z), -Double(t.columns.2.x))
+            // Project ARKit right-handed (X right, -Z forward) into 2D floorplan (X right, +Y forward)
+            let pt = Point2D(x: Double(t.columns.3.x), y: Double(-t.columns.3.z))
+            let heading = atan2(Double(t.columns.2.z), -Double(t.columns.2.x))
             self.onPoseSample?(pt, heading)
         }
     }
@@ -160,21 +161,23 @@ final class BeyondSightRoomCaptureCoordinator: NSObject, RoomCaptureViewDelegate
         }
     }
 
-    // MARK: - Geometry Conversion
+    // MARK: - Geometry Conversion & Architectural Cleanup
 
     private func convertCapturedRoom(_ room: CapturedRoom) -> FloorPlan {
-        var walls: [WallSegment] = []
+        var rawWalls: [WallSegment] = []
         for wall in room.walls {
             let (start, end) = endpointsForSurface(transform: wall.transform, width: wall.dimensions.x)
-            walls.append(
-                WallSegment(
-                    start: start,
-                    end: end,
-                    height: Double(wall.dimensions.y),
-                    material: .drywall
-                )
+            let seg = WallSegment(
+                start: start,
+                end: end,
+                height: Double(wall.dimensions.y),
+                material: .drywall
             )
+            if seg.length >= 0.35 {
+                rawWalls.append(seg)
+            }
         }
+        let walls = mergeCollinearWalls(rawWalls)
 
         var doors: [DoorOpening] = []
         for door in room.doors {
@@ -188,11 +191,12 @@ final class BeyondSightRoomCaptureCoordinator: NSObject, RoomCaptureViewDelegate
 
         var objects: [RoomObject] = []
         for obj in room.objects {
+            guard obj.dimensions.x >= 0.25 && obj.dimensions.z >= 0.25 else { continue }
             let center = Point2D(
                 x: Double(obj.transform.columns.3.x),
-                y: Double(obj.transform.columns.3.z)
+                y: Double(-obj.transform.columns.3.z)
             )
-            let yaw = atan2(Double(obj.transform.columns.0.z), Double(obj.transform.columns.0.x))
+            let yaw = atan2(Double(-obj.transform.columns.0.z), Double(obj.transform.columns.0.x))
             objects.append(
                 RoomObject(
                     category: String(describing: obj.category).capitalized,
@@ -212,6 +216,63 @@ final class BeyondSightRoomCaptureCoordinator: NSObject, RoomCaptureViewDelegate
         )
     }
 
+    /// Merges fragmented collinear RoomPlan wall segments within 10 deg and 0.25 m lateral offset
+    /// so multi-room scans stay clean and don't over-count wall crossings.
+    private func mergeCollinearWalls(_ input: [WallSegment]) -> [WallSegment] {
+        var remaining = input.sorted { $0.length > $1.length }
+        var merged: [WallSegment] = []
+
+        while !remaining.isEmpty {
+            var base = remaining.removeFirst()
+            var changed = true
+            while changed {
+                changed = false
+                let dx = base.end.x - base.start.x
+                let dy = base.end.y - base.start.y
+                let len = max(1e-6, hypot(dx, dy))
+                let ux = dx / len
+                let uy = dy / len
+
+                var idx = 0
+                while idx < remaining.count {
+                    let cand = remaining[idx]
+                    let cdx = cand.end.x - cand.start.x
+                    let cdy = cand.end.y - cand.start.y
+                    let clen = max(1e-6, hypot(cdx, cdy))
+                    let dot = abs((cdx / clen) * ux + (cdy / clen) * uy)
+                    guard dot >= 0.985 else { idx += 1; continue } // ~10 degrees
+
+                    // Perpendicular distance from candidate endpoints to base line
+                    let perp1 = abs((cand.start.x - base.start.x) * (-uy) + (cand.start.y - base.start.y) * ux)
+                    let perp2 = abs((cand.end.x - base.start.x) * (-uy) + (cand.end.y - base.start.y) * ux)
+                    guard max(perp1, perp2) <= 0.25 else { idx += 1; continue }
+
+                    // 1D projection along base axis
+                    let t1 = (cand.start.x - base.start.x) * ux + (cand.start.y - base.start.y) * uy
+                    let t2 = (cand.end.x - base.start.x) * ux + (cand.end.y - base.start.y) * uy
+                    let cMin = min(t1, t2)
+                    let cMax = max(t1, t2)
+                    // Overlap or gap <= 0.45 m
+                    guard cMax >= -0.45 && cMin <= len + 0.45 else { idx += 1; continue }
+
+                    let newMin = min(0.0, cMin)
+                    let newMax = max(len, cMax)
+                    base = WallSegment(
+                        id: base.id,
+                        start: Point2D(x: base.start.x + newMin * ux, y: base.start.y + newMin * uy),
+                        end: Point2D(x: base.start.x + newMax * ux, y: base.start.y + newMax * uy),
+                        height: max(base.height, cand.height),
+                        material: base.material
+                    )
+                    remaining.remove(at: idx)
+                    changed = true
+                }
+            }
+            merged.append(base)
+        }
+        return merged
+    }
+
     private func endpointsForSurface(transform: simd_float4x4, width: Float) -> (Point2D, Point2D) {
         let halfW = width * 0.5
         let leftLocal = SIMD4<Float>(-halfW, 0, 0, 1)
@@ -219,8 +280,8 @@ final class BeyondSightRoomCaptureCoordinator: NSObject, RoomCaptureViewDelegate
         let leftWorld = transform * leftLocal
         let rightWorld = transform * rightLocal
         return (
-            Point2D(x: Double(leftWorld.x), y: Double(leftWorld.z)),
-            Point2D(x: Double(rightWorld.x), y: Double(rightWorld.z))
+            Point2D(x: Double(leftWorld.x), y: Double(-leftWorld.z)),
+            Point2D(x: Double(rightWorld.x), y: Double(-rightWorld.z))
         )
     }
 }

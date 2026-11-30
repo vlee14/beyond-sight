@@ -164,15 +164,17 @@ export class Radar3DRenderer {
         maxY = Math.max(maxY, wall.start.y, wall.end.y);
       }
       this._cachedPlan = floorPlan;
+      const span = Number.isFinite(minX) ? Math.max(8, maxX - minX, maxY - minY) : 8;
       this._planMeta = {
         wallCount,
         align,
         cosA: Math.cos(align),
         sinA: Math.sin(align),
-        center: Number.isFinite(minX) ? { x: (minX + maxX) * 0.5, y: (minY + maxY) * 0.5 } : null
+        center: Number.isFinite(minX) ? { x: (minX + maxX) * 0.5, y: (minY + maxY) * 0.5 } : null,
+        gridHalf: Math.min(12, Math.max(4, Math.ceil(span * 0.6)))
       };
     }
-    const { align, cosA, sinA } = this._planMeta;
+    const { align, cosA, sinA, gridHalf } = this._planMeta;
     const center = this._planMeta.center || receiverPosition;
 
     // World (x, floorY) + vertical height z -> aligned centered 3D (X, Y_depth, Z_up)
@@ -229,12 +231,12 @@ export class Radar3DRenderer {
       };
     };
 
-    // 1. 3D Floor Plane Grid (-4m .. +4m)
-    const gridExtent = 4.5;
+    // 1. 3D Floor Plane Grid sized to the mapped space
+    const gridExtent = gridHalf + 0.5;
     ctx.strokeStyle = "rgba(56, 189, 248, 0.08)";
     ctx.lineWidth = 1;
     ctx.beginPath();
-    for (let g = -4; g <= 4; g++) {
+    for (let g = -gridHalf; g <= gridHalf; g++) {
       const a1 = project({ x: g, y: -gridExtent, z: 0 });
       const b1 = project({ x: g, y: gridExtent, z: 0 });
       if (a1 && b1) { ctx.moveTo(a1.x, a1.y); ctx.lineTo(b1.x, b1.y); }

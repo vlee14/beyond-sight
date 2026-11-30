@@ -120,12 +120,12 @@ public final class RTISolver {
             }
         }
 
-        // 1. Packet-rate confidence & soft noise-floor Z-gate weighted measurement vector y in R^N
+        // 1. Packet-rate confidence & gentle noise-floor Z-gate weighted measurement vector y in R^N
         var y = Array(repeating: 0.0, count: n)
         for i in 0..<n {
             let link = ordered[i]
-            let rateConf = max(0.4, min(1.0, link.packetRateHz / 1.2))
-            let zGate = max(0.18, min(1.0, (link.motionZScore - 0.7) / 1.1))
+            let rateConf = max(0.45, min(1.0, link.packetRateHz / 1.0))
+            let zGate = max(0.25, min(1.0, (link.motionZScore - 0.5) / 0.9))
             let raw: Double
             switch mode {
             case .attenuation:

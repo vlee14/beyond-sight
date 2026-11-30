@@ -390,8 +390,8 @@ export class RTISolver {
     const y = new Float64Array(n);
     for (let i = 0; i < n; i++) {
       const l = ordered[i];
-      const conf = Math.max(0.4, Math.min(1.0, (l.packetRateHz || 1.0) / 1.2));
-      const zGate = Math.max(0.18, Math.min(1.0, ((l.motionZScore || 0) - 0.7) / 1.1));
+      const conf = Math.max(0.45, Math.min(1.0, (l.packetRateHz || 1.0) / 1.0));
+      const zGate = Math.max(0.25, Math.min(1.0, ((l.motionZScore || 0) - 0.5) / 0.9));
       let raw = 0;
       if (mode === "attenuation") {
         raw = Math.max(0, l.attenuationDB);

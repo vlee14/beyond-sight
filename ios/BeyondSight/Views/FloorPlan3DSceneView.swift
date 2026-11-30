@@ -50,8 +50,10 @@ struct FloorPlan3DSceneView: UIViewRepresentable {
         cameraNode.camera = SCNCamera()
         cameraNode.camera?.fieldOfView = 48
         cameraNode.camera?.zNear = 0.1
-        cameraNode.camera?.zFar = 60.0
-        cameraNode.position = SCNVector3(4.5, 5.8, 6.2)
+        cameraNode.camera?.zFar = 80.0
+        let bounds = floorPlan.bounds(padding: 0.5)
+        let span = max(6.0, max(bounds.width, bounds.height))
+        cameraNode.position = SCNVector3(Float(span * 0.55), Float(span * 0.72), Float(span * 0.78))
         cameraNode.look(at: SCNVector3(0, 0.7, 0))
         scene.rootNode.addChildNode(cameraNode)
         view.pointOfView = cameraNode
@@ -152,8 +154,10 @@ struct FloorPlan3DSceneView: UIViewRepresentable {
                 centerOffset = receiverPosition
             }
 
-            // 1. Subtle 3D floor grid plane
-            let floorGeo = SCNPlane(width: 11, height: 11)
+            // 1. Subtle 3D floor grid plane sized dynamically to the mapped space
+            let span = max(11.0, max(floorPlan.bounds(padding: 1.5).width, floorPlan.bounds(padding: 1.5).height))
+            let halfGrid = Int((span * 0.5).rounded())
+            let floorGeo = SCNPlane(width: CGFloat(span), height: CGFloat(span))
             let floorMat = SCNMaterial()
             floorMat.diffuse.contents = UIColor(red: 0.05, green: 0.09, blue: 0.15, alpha: 0.9)
             floorMat.isDoubleSided = true
@@ -166,14 +170,14 @@ struct FloorPlan3DSceneView: UIViewRepresentable {
             // Thin 1m grid lines
             let gridMat = SCNMaterial()
             gridMat.diffuse.contents = UIColor(red: 0.22, green: 0.74, blue: 0.97, alpha: 0.12)
-            for i in -4...4 {
-                let lineX = SCNBox(width: 9.0, height: 0.004, length: 0.012, chamferRadius: 0)
+            for i in -halfGrid...halfGrid {
+                let lineX = SCNBox(width: CGFloat(span), height: 0.004, length: 0.012, chamferRadius: 0)
                 lineX.materials = [gridMat]
                 let nX = SCNNode(geometry: lineX)
                 nX.position = SCNVector3(0, 0.002, Float(i))
                 archRoot.addChildNode(nX)
 
-                let lineZ = SCNBox(width: 0.012, height: 0.004, length: 9.0, chamferRadius: 0)
+                let lineZ = SCNBox(width: 0.012, height: 0.004, length: CGFloat(span), chamferRadius: 0)
                 lineZ.materials = [gridMat]
                 let nZ = SCNNode(geometry: lineZ)
                 nZ.position = SCNVector3(Float(i), 0.002, 0)

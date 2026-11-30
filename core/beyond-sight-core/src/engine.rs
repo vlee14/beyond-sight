@@ -215,15 +215,26 @@ impl CoreState {
     }
 
     pub fn active_anchors(&self, now: f64) -> Vec<RFEmitter> {
+        let map_bounds = if !self.floor_plan.walls.is_empty() {
+            Some(floor_bounds(&self.floor_plan, 4.0))
+        } else {
+            None
+        };
         let mut anchors: Vec<RFEmitter> = self
             .emitters
             .values()
             .filter(|e| {
-                let fresh = (now - e.last_seen_ts) < 25.0 || e.is_user_locked;
-                let strong = e.last_rssi >= self.min_anchor_rssi && e.sample_count >= 3;
-                (e.is_user_locked || (e.is_stationary_anchor && strong))
+                let fresh = (now - e.last_seen_ts) < 20.0 || e.is_user_locked;
+                let strong = e.last_rssi >= self.min_anchor_rssi && e.sample_count >= 4;
+                let in_bounds = match (map_bounds, e.position) {
+                    (Some(b), Some(p)) if !e.is_user_locked => {
+                        p.x >= b.min_x && p.x <= b.max_x && p.y >= b.min_y && p.y <= b.max_y
+                    }
+                    (_, Some(_)) => true,
+                    _ => false,
+                };
+                (e.is_user_locked || (e.is_stationary_anchor && strong && in_bounds))
                     && e.mobility != "Moving"
-                    && e.position.is_some()
                     && fresh
             })
             .cloned()
@@ -237,6 +248,7 @@ impl CoreState {
                     let bn = !b.name.starts_with("RF Beacon") && !b.name.starts_with("BLE 0x");
                     bn.cmp(&an)
                 })
+                .then_with(|| b.sample_count.cmp(&a.sample_count))
                 .then_with(|| {
                     b.last_rssi
                         .partial_cmp(&a.last_rssi)

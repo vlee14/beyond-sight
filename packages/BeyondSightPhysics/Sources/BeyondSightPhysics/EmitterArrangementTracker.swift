@@ -97,12 +97,22 @@ public final class EmitterArrangementTracker {
         let shiftDB = mean - st.referenceMean
 
         // 1. Continuous high variance => emitter is actively moving (carried phone/watch/tablet).
-        if stdDev >= activeMotionStdThresholdDB {
+        // Fixed smart-home infrastructure (TVs, speakers, lights, hubs, APs) never walks around on its own;
+        // high RSSI volatility on those links is human motion crossing the Fresnel zone.
+        let isFixedInfra: Bool = {
+            switch emitter.kind {
+            case .smartTV, .smartSpeaker, .smartLight, .iotPlug, .router, .wifiAP, .espCSI:
+                return true
+            case .computer, .appleDevice, .wearable, .unknown:
+                return false
+            }
+        }()
+        if !isFixedInfra && stdDev >= 10.5 {
             st.calmSince = nil
             if st.highVarianceSince == nil {
                 st.highVarianceSince = timestamp
             }
-            if let since = st.highVarianceSince, timestamp - since >= 4.0 {
+            if let since = st.highVarianceSince, timestamp - since >= 10.0 {
                 st.shiftedSince = nil
                 states[emitter.id] = st
                 if emitter.mobility != .mobile {
