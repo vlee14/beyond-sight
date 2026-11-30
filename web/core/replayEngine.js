@@ -34,9 +34,9 @@ export class ReplayEngine {
     this.params = {
       rtiMode: "variance",
       useMedian3: true,
-      minRSSI: -78,
+      minRSSI: -83,
       noiseFloorDB: 1.6,
-      maxAnchors: 8
+      maxAnchors: 28
     };
   }
 

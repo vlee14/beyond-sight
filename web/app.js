@@ -196,7 +196,7 @@ async function pollLiveLoop() {
     const normEmitters = (payload.emitters || [])
       .map((e) => ({ ...e, lastRSSI: e.lastRSSI ?? e.lastRssi ?? -85 }))
       .filter((e) => e.position && (e.isUserLocked || e.lastRSSI >= Number(minRssiSlider.value)))
-      .slice(0, 12);
+      .slice(0, 28);
     currentState = {
       floorPlan: payload.floorPlan || { walls: [], doors: [], objects: [] },
       receiverPosition: payload.receiverPosition || { x: 0, y: 0 },

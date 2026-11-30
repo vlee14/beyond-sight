@@ -277,9 +277,9 @@ final class AppState: ObservableObject {
     /// and prefers high-rate named smart-home devices over sparse anonymous BLE MACs.
     var stationaryAnchors: [RFEmitter] {
         let now = Date()
-        let mapBounds = floorPlan.walls.isEmpty ? nil : floorPlan.bounds(padding: 4.0)
+        let mapBounds = floorPlan.walls.isEmpty ? nil : floorPlan.bounds(padding: 4.5)
         let fresh = emitters.values.filter { emitter in
-            let isStrongNearby = emitter.lastRSSI >= -78.0 && emitter.sampleCount >= 4
+            let isStrongNearby = emitter.lastRSSI >= -83.0 && emitter.sampleCount >= 4
             let inBounds: Bool
             if let b = mapBounds, let p = emitter.position, !emitter.isUserLocked {
                 inBounds = p.x >= b.minX && p.x <= b.maxX && p.y >= b.minY && p.y <= b.maxY
@@ -289,7 +289,7 @@ final class AppState: ObservableObject {
             let eligible = emitter.isUserLocked || (emitter.isStationaryAnchor && isStrongNearby && inBounds)
             return eligible &&
                 emitter.mobility != .mobile &&
-                now.timeIntervalSince(emitter.lastSeen) < 20.0
+                now.timeIntervalSince(emitter.lastSeen) < 25.0
         }
         return Array(
             fresh.sorted { lhs, rhs in
@@ -301,7 +301,7 @@ final class AppState: ObservableObject {
                     return lhs.sampleCount > rhs.sampleCount
                 }
                 return lhs.lastRSSI > rhs.lastRSSI
-            }.prefix(10)
+            }.prefix(28)
         )
     }
 
@@ -412,7 +412,7 @@ final class AppState: ObservableObject {
             emitter = existing
         } else {
             let initPos = initialRadialEstimate(emitterID: obs.emitterID, rssi: obs.rssi, txPower: tx)
-            let autoAnchor = obs.kind.likelyStationary || obs.rssi >= -76.0
+            let autoAnchor = obs.kind.likelyStationary || obs.rssi >= -83.0
             emitter = RFEmitter(
                 id: obs.emitterID,
                 name: obs.name,
